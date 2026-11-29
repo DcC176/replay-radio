@@ -8062,6 +8062,24 @@
     el.player.addEventListener('ended', boundaryCheck);
 
     el.ctrlVol.value = el.player.muted ? 0 : el.player.volume;
+
+    /* 原生控件一律关死：播放器有自己那套控制条（#pv-ctrl），Chrome 的原生控件一旦
+       被打开（右键菜单的「显示控件」、某些浏览器扩展、或未来的某段代码顺手写了
+       `controls = true`），画面底部就会再画一条「时间 / 音量 / 全屏」，和我们的条
+       上下叠着 —— 用户看到的就是「功能栏莫名其妙多出来一条」（2026-11-29 反馈）。
+       这条属性不受我们控制，所以监听它、改回来；CSS 那边还有一层兜底（见 style.css
+       的 `#player::-webkit-media-controls`），两层都不依赖对方。 */
+    el.player.controls = false;
+    try {
+      el.player.removeAttribute('controls');
+      new MutationObserver(function () {
+        if (el.player.controls || el.player.hasAttribute('controls')) {
+          el.player.removeAttribute('controls');
+          el.player.controls = false;
+        }
+      }).observe(el.player, { attributes: true, attributeFilter: ['controls'] });
+    } catch (e) { /* 老浏览器没有 MutationObserver：CSS 那条照常生效 */ }
+
     el.btnQpClose.addEventListener('click', function () { toggleQuality(false); });
     var chaptersClose = document.getElementById('chapters-close');
     if (chaptersClose) chaptersClose.addEventListener('click', function () { toggleChapters(false); });

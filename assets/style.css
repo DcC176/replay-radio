@@ -4878,6 +4878,17 @@ body.view-multi .col-right { display: none; }
   pointer-events: auto;
 }
 
+/* 原生视频控件永远不出现：播放器有自己那套（#pv-ctrl）。
+   controls 属性一旦被外部打开（右键「显示控件」/ 浏览器扩展），Chrome 会在画面底部
+   再画一条「时间 + 音量 + 全屏」，与我们的条上下叠成两条 —— 这就是用户看到的
+   「功能栏异常」。这里从样式层直接抹掉，即便属性被改回来也不会露出来；
+   app.js 的 MutationObserver 负责把属性本身也清掉。 */
+#player::-webkit-media-controls,
+#player::-webkit-media-controls-enclosure,
+#player::-webkit-media-controls-panel {
+  display: none !important;
+}
+
 /* ---------------------------------------------------------------- 主题切换过渡 */
 
 /* 用 View Transitions 做「从触点裁切展开」：

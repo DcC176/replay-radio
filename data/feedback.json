@@ -1,0 +1,5 @@
+{
+  "_note": "反馈收集地址。改这里即可换端点；serve.py 的 FEEDBACK_UPLOAD_URL 是同值的兜底（本文件被删也能用）。sharecode 是发布平台的访问口令，别删。",
+  "upload_url": "https://rr-feedback.app.workbuddy.host/api/feedback?sharecode=MPXUC3HKKA",
+  "upload": true
+}

@@ -36,7 +36,7 @@ OUT = os.path.join(ROOT, "发布")
 # 这些 build_* 目录纯属缓存（不进包、不进版本库），可以随时手动删除。
 BUILD = os.path.join(ROOT, "build_%s" % time.strftime("%Y%m%d_%H%M%S"))
 
-APP_VERSION = "1.9.41"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
+APP_VERSION = "1.9.42"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
 PYI_NAME = "ReplayRadio"                  # PyInstaller 内部用名（ASCII）
 # 给用户的文件名带版本号 —— 发布目录里会同时存在多个版本，一眼能看出哪个是新的。
 # 内部标识（APP_TAG、释放目录、实例探测）都走 HTTP 或固定字符串，**不依赖这个文件名**，
@@ -134,8 +134,9 @@ DATA_EXCLUDE_FILES = {"seg_state.json", ".main_data_owner", "follow_cache.json",
                       # 跟着包发出去就是「打开就看到别人的房间」。文件缺失时后端会用
                       # 默认设置（空列表 + ~/Videos/噼里啪啦/录播），所以不进包正合适。
                       "recorder.json",
-                      # 反馈上报的 webhook 配置（开发者自己的地址，不该发给用户）
-                      "feedback.json",
+                      # ⚠️ feedback.json **要随包发**：它现在装的是产品自己的收集地址
+                      # （自建 HTTPS 端点），不是开发者的私人 webhook。用户装完就能反馈，
+                      # 也能自己改这一个文件换地址；serve.py 里有同值兜底，删掉也不影响。
                       # 手动添加的工会成员（开发机上的测试名单，不该跟着包发出去）
                       "guilds_user.json",
                       # vtbs.moe 主播资料缓存（近 1 万条 / 约 2MB，纯缓存）

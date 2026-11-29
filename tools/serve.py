@@ -1223,7 +1223,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.41"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.42"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -1529,10 +1529,13 @@ FEEDBACK_FIELD_MAX = 2000
 # 只收这些诊断字段：**不碰** SESSDATA / Cookie / 完整路径。多收一个字段就多一分隐私风险。
 FEEDBACK_FIELDS = ("app", "version", "build", "view", "station", "ua",
                    "platform", "screen", "errors", "theme", "lang", "zoom", "route")
-# 默认收集地址：ntfy.sh 的一个**私有主题**（随机串，等同口令，没订阅就收不到）。
-# 想换成自己的服务器：data/feedback.json 里写 {"upload_url": "https://..."}；
+# 默认收集地址：**自建**的 HTTPS 接收端点（Node 服务，收到即按 JSON 原样落盘）。
+# 源码在工作区 feedback-endpoint/；接口只收不公开读，读取走带口令的 /api/list。
+# 想换成别的服务器：data/feedback.json 里写 {"upload_url": "https://..."}；
 # 关掉默认上传：{"upload": false}（提交后会直接打开保存文件夹）。
-FEEDBACK_UPLOAD_URL = "https://ntfy.sh/rr-fb-2a7c41d9e6b35f80"
+# ⚠️ 末尾的 sharecode 是发布平台给这个应用的访问口令，删掉会拿到平台的登录页而不是接口。
+FEEDBACK_UPLOAD_URL = ("https://rr-feedback.app.workbuddy.host/api/feedback"
+                       "?sharecode=MPXUC3HKKA")
 FEEDBACK_UPLOAD_ON = True
 FEEDBACK_IMG_MAX = 3
 FEEDBACK_IMG_BYTES = 4 * 1024 * 1024
@@ -5708,7 +5711,7 @@ def _following_people(force=False):
     if (not force and FOLLOW_PEOPLE_CACHE["list"]
             and now - FOLLOW_PEOPLE_CACHE["at"] < FOLLOW_PEOPLE_TTL):
         return list(FOLLOW_PEOPLE_CACHE["list"])
-    uids = _following_uids(force_uids)
+    uids = _following_uids(force)
     batches = [uids[i:i + FOLLOW_BATCH] for i in range(0, len(uids), FOLLOW_BATCH)]
 
     def one(batch):

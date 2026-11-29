@@ -12,6 +12,51 @@ v1.6.3 的平行版本：去掉了全部内置主播与品牌元素，首次打�
 
 ---
 
+## v1.9.42 · 2026-11-29
+
+### 用户看到的更新
+
+- 「添加主播」里展开的关注列表能正常读出来了，不再报 `name 'force_uids' is not defined`。
+- 播放器不会再莫名多出一条控制栏（浏览器原生那套「时间 / 音量 / 全屏」即使被打开也会被收掉）。
+- 反馈改成提交到自己的收集地址：在软件里填完直接发走，不再走第三方；发送失败仍会留在本机。
+
+### 关注列表：一个参数名写错，整条接口全挂
+
+- `serve.py:_following_people()` 里写的是 `_following_uids(force_uids)`，而函数签名是 `force=False`
+  —— `force_uids` 在那个作用域根本不存在，于是 `/api/stations/following` 每次都抛 NameError，
+  前端只能把 Python 的报错原样贴在面板上。
+- 修法：`_following_uids(force)`。实测接口返回 1465 位关注、`?refresh=1` 强制重读也正常。
+
+### 播放器：原生控件一律关死
+
+- `app.js` 初始化时 `controls = false`，并用 `MutationObserver` 盯着 `controls` 属性 ——
+  右键菜单的「显示控件」、浏览器扩展、或将来某段代码把它打开，都会被立刻清掉。
+- `style.css` 另加 `#player::-webkit-media-controls{display:none}` 兜底：即便属性被写回来，
+  原生那条也不会画出来。两层互不依赖。
+- 顺带确认显隐时机：鼠标离开后控制条 `opacity:0` 且 `pointer-events:none`（不吞点击），
+  移入即出现；页面上只有一条 `.pv-ctrl`。
+
+### 反馈：自建 HTTPS 收集端点
+
+- 端点源码 `feedback-endpoint/`（零依赖 Node）：`POST /api/feedback` 校验 schema 后按
+  `data/<年-月>/<编号>.json` 原样落盘（`wx` 防重复），另有 `GET /api/health`、
+  带口令的 `GET /api/list`；体积上限 24MB、每 IP 每小时 30 条。
+- 已发布为 `https://rr-feedback.app.workbuddy.host/`；桌面端 `FEEDBACK_UPLOAD_URL` 指向
+  `/api/feedback?sharecode=…`（sharecode 是发布平台的访问口令，删掉会拿到登录页）。
+- `data/feedback.json` 改为随包发布（从 `DATA_EXCLUDE_FILES` 移除），装完即可用，也能自己改这一个文件换地址；
+  `serve.py` 里的常量是同值兜底。
+
+### 验证
+
+- `/api/stations/following` 200，1465 人；`?refresh=1` 同样 200。
+- 原生控件：`controls=true` 与直接 `setAttribute('controls')` 两种写法都在 0.8s 内被清掉；
+  截图确认画面上只有一条控制条。
+- 反馈端到端：软件内提交 → `upload.ok=true / status=200`，端点计数 +1；
+  错误 token 访问 `/api/list` 返回 403。
+- 回归：直播间音量 11/11；`verify_release.py` 4 项 + 首屏冒烟 6/6。
+
+---
+
 ## v1.9.41 · 2026-11-28
 
 ### 用户看到的更新
