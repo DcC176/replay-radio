@@ -1124,7 +1124,7 @@ STATIONLESS_OK = (
     "/api/recorder/media", "/api/recorder/add",
     "/api/recorder/remove", "/api/recorder/start", "/api/recorder/stop",
     "/api/recorder/settings", "/api/recorder/pick", "/api/recorder/open",
-    "/api/recorder/name_test", "/api/recorder/reveal",
+    "/api/recorder/name_test", "/api/recorder/reveal", "/api/fs/list",
 )
 
 
@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.44"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.45"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2670,54 +2670,120 @@ def api_clip_cover_choose(obj):
                  "landscape": r["landscape"], "portrait": r["portrait"]}
 
 
-def _pick_dir_win32(initial=""):
-    """Windows 原生「选择文件夹」对话框（ctypes，不依赖 tk/Add-Type）。"""
+def _pick_dir_win32(initial="", title="选择文件夹"):
+    """Windows 原生「选择文件夹」对话框；返回选中路径、"" = 用户取消、None = 不支持。
+
+    ⚠️ 这里修过两个致命错（v1.9.45），它们让「选择」按钮**永远**打不开：
+       ① `BROWSEINFOW.pszDisplayName` 声明成 LPWSTR 却传 `create_unicode_buffer` →
+          `TypeError: incompatible types, c_wchar_Array_1024 ... instead of c_wchar_p`，
+          异常被外层 `except Exception: return None` 吞掉 → 接口恒回 501，
+          而前端只在有 dir 时才给提示 → 按钮点了完全没反应。
+          改成 `POINTER(c_wchar)` 才接受缓冲区。
+       ② `shell32.SHBrowseForFolderW` 没声明 restype，默认 `c_int` —— 64 位下 PIDL 指针
+          被截断，即便弹窗出来了取路径也必然失败。显式 `c_void_p` + argtypes。
+    另外：对话框必须在 **STA 线程**里有自己的消息循环；原来在 HTTP 线程里
+    `CoInitialize(None)`（MTA）弹窗，行为不确定。
+    """
     if os.name != "nt":
         return None
     try:
         import ctypes
         from ctypes import wintypes
-        ole32 = ctypes.windll.ole32
-        shell32 = ctypes.windll.shell32
-        ole32.CoInitialize(None)
-
-        class BROWSEINFOW(ctypes.Structure):
-            _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
-                        ("pszDisplayName", wintypes.LPWSTR), ("lpszTitle", wintypes.LPCWSTR),
-                        ("ulFlags", wintypes.UINT), ("lpfn", ctypes.c_void_p),
-                        ("lParam", wintypes.LPARAM), ("iImage", ctypes.c_int)]
-
-        BFFM_INITIALIZED = 1
-        BFFM_SETSELECTIONW = 0x400 + 102
-        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HWND, ctypes.c_uint,
-                                     wintypes.WPARAM, wintypes.LPARAM)
-        init = os.path.abspath(initial) if initial else ""
-
-        def _cb(hwnd, msg, wp, lp):
-            if msg == BFFM_INITIALIZED and init:
-                shell32.SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, init)
-            return 0
-
-        fn = WNDPROC(_cb)
-        buf = ctypes.create_unicode_buffer(1024)
-        bi = BROWSEINFOW(None, None, buf, "选择保存片段的位置", 0, fn, 0, 0)
-        pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
-        if not pidl:
-            return ""
-        try:
-            out = ctypes.create_unicode_buffer(2048)
-            if not shell32.SHGetPathFromIDListW(pidl, out):
-                return ""
-            return out.value
-        finally:
-            ole32.CoTaskMemFree(pidl)
     except Exception:
         return None
+
+    box = {}
+
+    def run():
+        try:
+            ole32 = ctypes.windll.ole32
+            shell32 = ctypes.windll.shell32
+            user32 = ctypes.windll.user32
+        except Exception as e:
+            box["err"] = str(e)
+            return
+        try:
+            # ⚠️ 必须用 OleInitialize（= STA + OLE）。实测只 CoInitializeEx(STA) 时
+            #    SHBrowseForFolderW 立刻返回 NULL，连窗口都不建 —— 看起来就是「点了没反应」。
+            hr = ole32.OleInitialize(None)
+            if hr not in (0, 1):                     # S_OK / S_FALSE（已初始化）
+                ole32.CoInitializeEx(None, 0x2)
+        except Exception:
+            pass
+        try:
+            class BROWSEINFOW(ctypes.Structure):
+                _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
+                            ("pszDisplayName", ctypes.POINTER(ctypes.c_wchar)),
+                            ("lpszTitle", wintypes.LPCWSTR), ("ulFlags", wintypes.UINT),
+                            ("lpfn", ctypes.c_void_p), ("lParam", wintypes.LPARAM),
+                            ("iImage", ctypes.c_int)]
+
+            BFFM_INITIALIZED = 1
+            BFFM_SETSELECTIONW = 0x400 + 102
+            BIF_RETURNONLYFSDIRS = 0x1
+            BIF_EDITBOX = 0x10
+            BIF_NEWDIALOGSTYLE = 0x40
+            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HWND, ctypes.c_uint,
+                                         wintypes.WPARAM, wintypes.LPARAM)
+            init = os.path.abspath(initial) if initial else ""
+
+            # ⚠️ SendMessageW 在 user32 里，不在 shell32 —— 写成 shell32.SendMessageW
+            #    会在初始化回调里抛 `function 'SendMessageW' not found`，
+            #    对话框直接建不起来，表现为「点了没反应」。
+            user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                            wintypes.WPARAM, wintypes.LPWSTR]
+
+            def _cb(hwnd, msg, wp, lp):
+                if msg == BFFM_INITIALIZED and init:
+                    try:
+                        user32.SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, init)
+                    except Exception:
+                        pass
+                return 0
+
+            fn = WNDPROC(_cb)
+            buf = ctypes.create_unicode_buffer(1024)
+            bi = BROWSEINFOW(user32.GetForegroundWindow(), None, buf, title,
+                             BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+                             ctypes.cast(fn, ctypes.c_void_p), 0, 0)
+            shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BROWSEINFOW)]
+            shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+            pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
+            if not pidl:
+                box["path"] = ""                     # 取消
+                return
+            try:
+                out = ctypes.create_unicode_buffer(2048)
+                shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+                shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+                box["path"] = out.value if shell32.SHGetPathFromIDListW(pidl, out) else ""
+            finally:
+                try:
+                    ole32.CoTaskMemFree(ctypes.c_void_p(pidl))
+                except Exception:
+                    pass
+        except Exception as e:
+            box["err"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+        finally:
+            try:
+                ole32.OleUninitialize()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=run, name="pick-dir", daemon=True)
+    t.start()
+    t.join(300)                                       # 弹窗挂住也不能把请求永久挂死
+    if t.is_alive():
+        return ""
+    if "err" in box:
+        print("[pick] 原生选择器失败：%s" % box["err"])
+        return None
+    return box.get("path", "")
 
 
 def api_clip_pick(obj):
     cur = _clip_check_dir(obj.get("initial") or _clip_default_dir()) or _clip_default_dir()
-    p = _pick_dir_win32(cur)
+    p = _pick_dir_win32(cur, "选择片段保存目录")
     if p is None:
         return 501, {"error": "这个系统不支持原生文件夹选择，请直接输入路径", "dir": ""}
     if p == "":
@@ -4630,10 +4696,49 @@ def api_rc_name_test(obj):
         _clip_check_dir(doc["settings"]["dir"]) or doc["settings"]["dir"], rel) + ".flv"}
 
 
+def api_fs_list(query):
+    """GET /api/fs/list?path= —— 列出某个目录下的**子目录**（给网页里的目录选择器用）。
+
+    为什么不用系统原生对话框：`SHBrowseForFolder` 必须在**进程主线程**上调用，
+    而这里所有请求都跑在 ThreadingHTTPServer 的工作线程里（实测工作线程 + OleInitialize
+    也永远不弹窗、直接卡住），所以「选择」按钮一直是死的。网页内自绘选择器不依赖
+    窗口线程、也不会被浏览器挡在后面，行为可预期。
+    只列目录名，不读文件内容；不传 path 时给驱动器列表。
+    """
+    raw = (query.get("path", [""])[0] or "").strip()
+    if not raw:
+        drives = []
+        for c in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            root = c + ":\\"
+            if os.path.isdir(root):
+                drives.append({"name": c + ":", "path": root})
+        return 200, {"path": "", "parent": "", "drives": drives, "dirs": []}
+    p = os.path.abspath(os.path.expanduser(raw))
+    if not os.path.isdir(p):
+        return 400, {"error": "目录不存在：%s" % p}
+    dirs = []
+    try:
+        with os.scandir(p) as it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        dirs.append({"name": e.name, "path": e.path})
+                except OSError:
+                    continue
+    except OSError as e:
+        return 400, {"error": "读取目录失败：%s" % str(e)[:80]}
+    dirs.sort(key=lambda d: d["name"].lower())
+    trimmed = p.rstrip("\\/")
+    parent = os.path.dirname(trimmed)
+    if parent and parent == trimmed:
+        parent = ""                     # 盘符根目录：上一级就是驱动器列表
+    return 200, {"path": p, "parent": parent or "", "dirs": dirs[:800]}
+
+
 def api_rc_pick(obj):
     doc = _rc_doc()
     cur = _clip_check_dir(doc["settings"]["dir"]) or _rc_default_dir()
-    p = _pick_dir_win32(cur)
+    p = _pick_dir_win32(cur, "选择录制输出目录")
     if p is None:
         return 501, {"error": "这个系统不支持原生文件夹选择，请直接输入路径"}
     if p == "":
@@ -11357,6 +11462,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_rc_state(q))
         if parsed.path == "/api/recorder/files":
             return self._json(*api_rc_files(q))
+        if parsed.path == "/api/fs/list":
+            return self._json(*api_fs_list(q))
         if parsed.path == "/api/recorder/danmu":
             return self._json(*api_rc_danmu(q))
         if parsed.path == "/api/recorder/media":

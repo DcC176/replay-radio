@@ -7071,16 +7071,12 @@
       });
     }
     if (el.rcPick) el.rcPick.addEventListener('click', function () {
-      fetch('/api/recorder/pick', { method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: '{}' })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (d && d.dir) {
-            if (el.rcDir) el.rcDir.value = d.dir;
-            rcSaveSettings({ dir: d.dir }, 'dir');
-          }
-        }).catch(function (e) { pvToast('选目录失败：' + e); });
+      /* 走网页内的目录选择器（见 fsOpen 的注释：原生对话框在工作线程里弹不出来）。
+         选完才写回输入框并保存，取消则什么都不变。 */
+      fsOpen((el.rcDir && el.rcDir.value) || '', function (p) {
+        if (el.rcDir) el.rcDir.value = p;
+        rcSaveSettings({ dir: p }, 'dir');
+      });
     });
   }
 
@@ -7304,19 +7300,12 @@
   function pickClipDir() {
     var inp = document.getElementById('clip-dir');
     if (!inp) return;
-    clipNote('请在弹窗里选择保存位置…');
-    postJSON('/api/clip/pick', { initial: inp.value || '' }).then(function (d) {
-      if (d && d.dir) {
-        inp.value = d.dir;
-        store.set('xl_clip_dir', d.dir);
-        clipNote('');
-      } else if (d && d.error) {
-        clipNote(d.error + '（可直接在上面的输入框里输入路径）');
-        inp.focus();
-      } else {
-        clipNote('已取消');
-      }
-    }).catch(function () { clipNote('打开文件夹选择器失败，请直接输入路径'); });
+    clipNote('');
+    fsOpen(inp.value || '', function (p) {
+      inp.value = p;
+      store.set('xl_clip_dir', p);
+      clipNote('');
+    });
   }
 
   function saveClips() {
@@ -15531,8 +15520,96 @@
     });
   }
 
+  /* ---------------------------------------------------------- 目录选择器（v1.9.45）
+     为什么不用系统原生对话框：SHBrowseForFolder 只能在**进程主线程**弹窗，
+     而所有请求都跑在 ThreadingHTTPServer 的工作线程里 —— 实测工作线程 + OleInitialize
+     也永远弹不出来（还卡住请求），所以「选择」按钮一直是死的。
+     这里改成网页内浏览目录：/api/fs/list 只返回子目录名，点进目录、再点「用这个目录」。 */
+  var fsState = {cb: null, path: '', parent: ''};
+
+  function fsClose() {
+    var m = document.getElementById('fs-mask');
+    if (m) m.hidden = true;
+    fsState.cb = null;
+  }
+
+  function fsRender(d) {
+    var body = document.getElementById('fs-body');
+    var note = document.getElementById('fs-note');
+    var pathEl = document.getElementById('fs-path');
+    var up = document.getElementById('fs-up');
+    if (!body) return;
+    if (d.error) {
+      if (note) note.textContent = d.error;
+      return;
+    }
+    fsState.path = d.path || '';
+    fsState.parent = d.parent || '';
+    if (pathEl) pathEl.textContent = d.path || '我的电脑';
+    if (up) up.disabled = !d.path;
+    if (note) note.textContent = '';
+    var rows = [];
+    (d.drives || []).forEach(function (x) {
+      rows.push('<button class="fs-row" type="button" data-fs-go="' + esc(x.path) + '">💽 '
+        + esc(x.name) + '</button>');
+    });
+    (d.dirs || []).forEach(function (x) {
+      rows.push('<button class="fs-row" type="button" data-fs-go="' + esc(x.path) + '">📁 '
+        + esc(x.name) + '</button>');
+    });
+    body.innerHTML = rows.length ? rows.join('')
+      : '<p class="fs-empty">这个目录下没有子目录，可以直接点「用这个目录」</p>';
+    body.scrollTop = 0;
+  }
+
+  function fsLoad(path) {
+    return fetch('/api/fs/list?path=' + encodeURIComponent(path || ''))
+      .then(function (r) { return r.json(); })
+      .then(fsRender)
+      .catch(function (e) {
+        var note = document.getElementById('fs-note');
+        if (note) note.textContent = '读取目录失败：' + e;
+      });
+  }
+
+  function fsOpen(startPath, cb) {
+    var m = document.getElementById('fs-mask');
+    if (!m) return;
+    fsState.cb = cb;
+    m.hidden = false;
+    fsLoad(startPath || '');
+  }
+
+  function bindFsPicker() {
+    var mask = document.getElementById('fs-mask');
+    if (!mask || mask.getAttribute('data-bound') === '1') return;
+    mask.setAttribute('data-bound', '1');
+    document.getElementById('fs-close').addEventListener('click', fsClose);
+    document.getElementById('fs-cancel').addEventListener('click', fsClose);
+    mask.addEventListener('click', function (e) { if (e.target === mask) fsClose(); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !mask.hidden) fsClose();
+    });
+    document.getElementById('fs-up').addEventListener('click', function () {
+      var up = document.getElementById('fs-up');
+      if (up.disabled) return;
+      fsLoad(fsState.parent || '');
+    });
+    document.getElementById('fs-body').addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-fs-go]') : null;
+      if (b) fsLoad(b.getAttribute('data-fs-go'));
+    });
+    document.getElementById('fs-ok').addEventListener('click', function () {
+      var p = fsState.path;
+      var cb = fsState.cb;
+      fsClose();
+      if (p && cb) cb(p);
+    });
+  }
+
   function bootAux() {
     mountStationPicker();
+    bindFsPicker();
     /* 录制回放浮层：关闭方式三种（按钮 / 点遮罩 / Esc）。
        不这么做的话，浮层一旦打开就只能刷新页面 —— 它盖在全部界面之上。 */
     var rpMask = document.getElementById('rp-mask');

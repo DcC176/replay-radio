@@ -235,6 +235,25 @@ window.__BOOT_T0 = Date.now();
   </div>
 </div>
 
+<!-- 网页内目录选择器（v1.9.45）：替代系统原生对话框。
+     原生 SHBrowseForFolder 只能在进程主线程弹窗，而服务跑在工作线程里 ——
+     按钮点了永远没反应，所以改成自绘。 -->
+<div class="fs-mask" id="fs-mask" hidden>
+  <div class="fs-card" role="dialog" aria-modal="true" aria-label="选择文件夹">
+    <div class="fs-h">
+      <b>选择文件夹</b><span class="fs-path" id="fs-path">—</span>
+      <button class="btn small ghost" id="fs-close" type="button">关闭</button>
+    </div>
+    <div class="fs-body" id="fs-body"></div>
+    <div class="fs-foot">
+      <button class="btn small ghost" id="fs-up" type="button">上一级</button>
+      <span class="fs-note" id="fs-note"></span>
+      <button class="btn small ghost" id="fs-cancel" type="button">取消</button>
+      <button class="btn small primary" id="fs-ok" type="button">用这个目录</button>
+    </div>
+  </div>
+</div>
+
 <div class="glow"></div>
 
 <header class="topbar">
