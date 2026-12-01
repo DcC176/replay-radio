@@ -1,10 +1,10 @@
 {
-  "version": "1.9.42",
-  "name": "ReplayRadio-v1.9.42.exe",
-  "size": 56478328,
-  "sha256": "5cff8b95d4593142c28f1bbfd53e442612f7e3adfe65bc243909cee5a9aaad20",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.42/ReplayRadio-v1.9.42.exe",
-  "published": "2026-11-29T05:55:11Z",
-  "notes": "「添加主播」里展开关注列表不再报错；播放器不会多出一条控制栏；反馈改投自建收集地址，发送失败仍留在本机",
+  "version": "1.9.45",
+  "name": "ReplayRadio-v1.9.45.exe",
+  "size": 56493040,
+  "sha256": "1cc5cb7000b6b8dcbefdfb0f80934abff6339ce64fa99de0c7697d2d8cd54604",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.45/ReplayRadio-v1.9.45.exe",
+  "published": "2026-12-01T17:10:50Z",
+  "notes": "首次打开就能扫码登录并批量添加关注的主播；录播弹幕能正常录制和回放；录制目录选择改为软件内浏览",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
