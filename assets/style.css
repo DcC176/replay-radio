@@ -4686,6 +4686,53 @@ body.view-multi .col-right { display: none; }
   font: inherit; font-size: 12.5px; cursor: pointer;
 }
 .ob-bulk-open:hover { border-color: var(--red); color: var(--text); }
+/* 首次启动扫码登录：与「从关注列表批量添加」同一栏，登录成功后自动展开下面的列表 */
+.ob-login { margin-top: 14px; }
+.ob-login-open {
+  display: block; width: 100%; padding: 9px;
+  border: 1px solid var(--red); border-radius: 9px;
+  background: none; color: var(--red);
+  font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.ob-login-open:hover { background: var(--red); color: var(--on-red); }
+/* ---- 录制回放浮层（v1.9.43）----
+   本地 FLV + 同名 XML 弹幕：视频用原生控件（本地文件，暂停/拖动/音量都是标准行为），
+   弹幕是自己画的覆盖层，全部 pointer-events:none，不能挡住控件条。 */
+.rp-mask {
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+  background: rgba(0, 0, 0, .72);
+}
+.rp-mask[hidden] { display: none; }
+.rp-card {
+  width: min(880px, 100%); max-height: calc(100vh - 48px);
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 16px 18px; border: 1px solid var(--line-2); border-radius: 14px;
+  background: var(--panel); box-shadow: 0 18px 48px rgba(0, 0, 0, .45);
+}
+.rp-card .upd-h { display: flex; align-items: center; gap: 8px; }
+.rp-card .upd-h b { font-weight: 600; }
+.rp-stage {
+  position: relative; width: 100%; aspect-ratio: 16 / 9;
+  background: #000; border-radius: 10px; overflow: hidden;
+}
+.rp-stage video { display: block; width: 100%; height: 100%; object-fit: contain; }
+.rp-danmu { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.rp-dm {
+  position: absolute; left: 100%; white-space: nowrap; will-change: transform;
+  font-weight: 600; line-height: 1.2;
+  text-shadow: 0 1px 2px #000, 0 0 3px #000, 1px 0 1px #000, -1px 0 1px #000;
+  animation: rp-fly 6s linear forwards;
+}
+@keyframes rp-fly {
+  from { transform: translateX(0); }
+  to { transform: translateX(calc(-100% - 100vw)); }
+}
+.ob-login-box[hidden] { display: none; }
+.ob-login-box { margin-top: 12px; text-align: center; }
+.ob-login-qr { display: inline-block; min-height: 152px; }
+.ob-login-qr:empty { display: none; }
+.ob-login-status { margin: 6px 0; font-size: 12px; color: var(--text-2); }
 .ob-bulk-open[hidden] { display: none; }
 .ob-bulk-box[hidden] { display: none; }
 .ob-bulk-box { margin-top: 12px; }

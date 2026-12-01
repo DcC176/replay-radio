@@ -1120,7 +1120,8 @@ STATIONLESS_OK = (
     "/api/playlist/create", "/api/playlist/move",
     "/api/playlist/like", "/api/lyrics", "/api/stations/weibo", "/api/dd/actions", "/api/dd/wordcloud", "/api/dd/lives", "/api/dd/fans", "/api/dd/profile",
     # 录播姬：录的是任意直播间，与「有没有注册主播」无关
-    "/api/recorder/state", "/api/recorder/files", "/api/recorder/add",
+    "/api/recorder/state", "/api/recorder/files", "/api/recorder/danmu",
+    "/api/recorder/media", "/api/recorder/add",
     "/api/recorder/remove", "/api/recorder/start", "/api/recorder/stop",
     "/api/recorder/settings", "/api/recorder/pick", "/api/recorder/open",
     "/api/recorder/name_test", "/api/recorder/reveal",
@@ -3728,12 +3729,13 @@ def _rc_dm_parse(data, entry, start_ts):
 
 
 def _rc_dm_worker(room, path, start_ts, stop, entry):
+    # 公开直播的弹幕网关用 buvid3 访客身份就能连，登录不是必需的。
+    # 原来这里直接 return，未登录时只剩一个空 XML（甚至没有文件），是「弹幕文件不可用」的主因。
+    uid = 0
     try:
-        if self_uid() <= 0:
-            _rc_log("未登录 B 站，跳过弹幕保存", room, entry.get("name"), "warn")
-            return
+        uid = int(self_uid() or 0)
     except Exception:
-        return
+        pass
     try:
         fh = open(path, "w", encoding="utf-8", newline="\n")
     except OSError as e:
@@ -3762,7 +3764,7 @@ def _rc_dm_worker(room, path, start_ts, stop, entry):
                 sock = _ws_handshake(host, port, "/sub", {
                     "Origin": "https://live.bilibili.com", "User-Agent": UA, "Cookie": ck})
                 _ws_send(sock, _bili_pack(json.dumps({
-                    "uid": self_uid(), "roomid": int(room), "proto_ver": 2,
+                    "uid": uid, "roomid": int(room), "proto_ver": 2,
                     "buvid": bili_buvid3(), "platform": "web", "clientver": "1.14.3",
                     "type": 2, "key": info["token"]}).encode(), 7))
                 entry["err"] = ""
@@ -4239,7 +4241,60 @@ def api_rc_state(query):
                  "rooms": [_rc_room_payload(doc, r) for r in doc["rooms"]]}
 
 
+def _rc_flv_paths(d):
+    """列出一个输出目录里的 .flv —— 含**一层子目录**。
+
+    ⚠️ 默认文件名模板按主播名分子目录（`<目录>/<主播名>/录制-….flv`），而文件列表
+       原来只 `os.listdir(目录)`：于是面板永远显示「还没有录制文件」，
+       连带「回放」按钮和弹幕侧车都找不到文件。这里把一层子目录一并扫掉。
+    """
+    d2 = _clip_check_dir(d)
+    if not d2 or not os.path.isdir(d2):
+        return []
+    roots = [d2]
+    try:
+        roots += [os.path.join(d2, x) for x in os.listdir(d2)
+                  if os.path.isdir(os.path.join(d2, x))]
+    except OSError:
+        pass
+    out = []
+    for root in roots:
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for f in names:
+            if f.lower().endswith(".flv"):
+                fp = os.path.join(root, f)
+                if os.path.isfile(fp):
+                    out.append(fp)
+    return out
+
+
+def _rc_dirs(doc):
+    """所有可能放录像的目录：各房间自己的 + 全局输出目录。"""
+    ds = set()
+    for r in doc["rooms"]:
+        d = _clip_check_dir(r.get("dir") or doc["settings"]["dir"])
+        if d:
+            ds.add(os.path.abspath(d))
+    d0 = _clip_check_dir(doc["settings"]["dir"])
+    if d0:
+        ds.add(os.path.abspath(d0))
+    return ds
+
+
+def _rc_find_flv(dirs, name):
+    """按文件名找录像（允许一层子目录，见 _rc_flv_paths）。"""
+    for d in dirs:
+        for fp in _rc_flv_paths(d):
+            if os.path.basename(fp) == name:
+                return fp
+    return None
+
+
 def api_rc_files(query):
+
     """GET /api/recorder/files?room= —— 已录文件（按修改时间倒序）。"""
     room = (query.get("room", [""])[0] or "").strip()
     doc = _rc_doc()
@@ -4255,17 +4310,7 @@ def api_rc_files(query):
     out = []
     seen = set()
     for rm, nm, d in targets:
-        d2 = _clip_check_dir(d)
-        if not d2 or not os.path.isdir(d2):
-            continue
-        try:
-            names = os.listdir(d2)
-        except OSError:
-            continue
-        for f in names:
-            if not f.lower().endswith(".flv"):
-                continue
-            fp = os.path.join(d2, f)
+        for fp in _rc_flv_paths(d):
             # 多个房间用同一个输出目录时（默认就是），同一文件只会被扫一次
             if fp in seen:
                 continue
@@ -4274,15 +4319,130 @@ def api_rc_files(query):
             except OSError:
                 continue
             seen.add(fp)
-            out.append({"room": rm, "name": nm, "file": f, "size": stt.st_size,
-                        "mtime": int(stt.st_mtime), "dir": d2,
-                        "path": fp})
+            out.append({"room": rm, "name": nm, "file": os.path.basename(fp),
+                        "size": stt.st_size, "mtime": int(stt.st_mtime),
+                        "dir": os.path.dirname(fp), "path": fp})
     out.sort(key=lambda x: -x["mtime"])
     return 200, {"files": out[:300], "total": len(out),
                  "dir": doc["settings"]["dir"]}
 
 
+def _rc_danmu_read(path):
+    """解析录制侧车 XML → [{t, text, mode, size, color}]，按 t 升序。
+
+    p 字段是 B 站播放器格式：时间,模式,字号,颜色,时间戳,池,uid,数据id。
+    第一项就是相对视频开头的秒数，正好用来对齐本地 FLV 回放。
+
+    ⚠️ 录制被强杀（关软件、断电、结束进程）时 XML 只写了开头、没有 `</i>` 收尾，
+       直接 ET.parse 会整份失败 —— 用户看到的就是「弹幕文件不可用」。
+       这里先补收尾、切掉最后半条记录再解析，已经写进文件的那部分照样能读。
+    """
+    try:
+        import xml.etree.ElementTree as ET
+        with open(path, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        if "</i>" not in raw:
+            cut = raw.rfind("</d>")
+            if cut > 0:
+                raw = raw[:cut + 4]
+            raw += "\n</i>\n"
+        root = ET.fromstring(raw)
+    except Exception as e:
+        return None, "弹幕文件读取失败：%s" % e
+    out = []
+    for d in root.iter("d"):
+        p = (d.get("p") or "").split(",")
+        if not p:
+            continue
+        try:
+            t = max(0.0, float(p[0]))
+        except (ValueError, IndexError):
+            t = 0.0
+
+        def f(i, default):
+            try:
+                return int(float(p[i]))
+            except (ValueError, IndexError):
+                return default
+
+        text = d.text or ""
+        if text:
+            out.append({"t": round(t, 2), "text": text, "mode": f(1, 1),
+                        "size": f(2, 25), "color": f(3, 16777215)})
+    out.sort(key=lambda x: x["t"])
+    return out, ""
+
+
+def api_rc_danmu(query):
+    """GET /api/recorder/danmu?file=<录制文件名> —— 读取同名 XML 侧车。"""
+    name = (query.get("file", [""])[0] or "").strip()
+    if not name.lower().endswith(".flv"):
+        return 400, {"error": "只接受录制生成的 .flv 文件"}
+    hit = _rc_find_flv(_rc_dirs(_rc_doc()), name)
+    if not hit:
+        return 404, {"error": "录制文件不存在"}
+    xml = os.path.splitext(hit)[0] + ".xml"
+    if not os.path.isfile(xml):
+        return 404, {"error": "这份录制没有弹幕文件（可能录制时未开启弹幕保存）"}
+    danmu, err = _rc_danmu_read(xml)
+    if err:
+        return 500, {"error": err}
+    return 200, {"file": name, "count": len(danmu), "danmu": danmu}
+
+
+def _rc_media_path(name):
+    """校验录制文件名 → 绝对路径；只允许输出目录内的 .flv，防目录穿越。"""
+    if not name or not name.lower().endswith(".flv") or "/" in name or "\\" in name:
+        return None
+    return _rc_find_flv(_rc_dirs(_rc_doc()), name)
+
+
+def api_rc_media(handler, query):
+    """GET /api/recorder/media?file=<录制文件名> —— 本地 FLV 回放（支持 Range）。"""
+    name = (query.get("file", [""])[0] or "").strip()
+    path = _rc_media_path(name)
+    if not path:
+        return 404, {"error": "录制文件不存在"}
+    size = os.path.getsize(path)
+    rng = handler.headers.get("Range") or ""
+    start, end = 0, size - 1
+    status = 200
+    if rng.startswith("bytes="):
+        m = re.match(r"bytes=(\d+)-(\d*)", rng)
+        if m:
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else size - 1
+            if start >= size:
+                handler.send_response(416)
+                handler.send_header("Content-Range", "bytes */%d" % size)
+                handler.end_headers()
+                return None
+            end = min(end, size - 1)
+            status = 206
+    handler.send_response(status)
+    handler.send_header("Content-Type", "video/x-flv")
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Content-Length", str(end - start + 1))
+    if status == 206:
+        handler.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+    handler.end_headers()
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 18, left))
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                left -= len(chunk)
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    return None
+
+
 def api_rc_add(obj):
+
     """POST /api/recorder/add {input} —— 房间号 / 直播间链接 / 主播 UID。"""
     _rc_ensure_loop()
     doc = _rc_doc()
@@ -9497,6 +9657,9 @@ def api_login_poll(key):
             save_credential("SESSDATA", sess)
         if jct:
             save_credential("bili_jct", jct)
+        # ⚠️ 必须清掉 uid 缓存：未登录启动时 self_uid() 会把 0 缓存下来，
+        #    不清的话「首屏扫码登录 → 立刻读关注列表」会一直 401，得重启软件才有用。
+        _UID[0] = None
         out["logged"] = bool(sess)
         out["jct"] = bool(jct)
         if not sess:
@@ -9508,6 +9671,7 @@ def api_login_poll(key):
 
 def api_logout():
     status_cache_clear()
+    _UID[0] = None                 # 退出后再扫码登录要重新取 uid，别沿用上一个人的
     if os.path.exists(SESS_FILE):
         try:
             os.remove(SESS_FILE)
@@ -11174,6 +11338,13 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_rc_state(q))
         if parsed.path == "/api/recorder/files":
             return self._json(*api_rc_files(q))
+        if parsed.path == "/api/recorder/danmu":
+            return self._json(*api_rc_danmu(q))
+        if parsed.path == "/api/recorder/media":
+            r = api_rc_media(self, q)
+            if r is not None:
+                return self._json(*r)
+            return None
         if parsed.path == "/api/dd/actions":
             return self._json(*api_dd_actions(q))
         if parsed.path == "/api/dd/profile":
