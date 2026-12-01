@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.43"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.44"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -3676,19 +3676,38 @@ def _rc_dm_write(entry, line):
         pass
 
 
+def _rc_int(v, default):
+    """宽松取整数：B 站字段偶尔是 "" / null / "12.0"，直接 int() 会整条丢。"""
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
 def _rc_dm_line(info, start_ts):
-    """DANMU_MSG → 一行 <d p="...">。解析不出来返回空串。"""
+    """DANMU_MSG → 一行 <d p="...">。解析不出来返回空串。
+
+    ⚠️ 字段位置踩过坑（v1.9.44 修的「弹幕文件完全没内容」）：
+       B 站现在把 模式 / 字号 / 颜色 放在 **info[0]**（例：[0,1,25,16777215,<ms>,…]），
+       而 info[2] 是用户（[uid, 昵称, …]）、info[3] 是**粉丝牌**（[等级, 牌子, 主播名, …]）。
+       老代码从 info[3] 取 size/color —— 拿到的是牌子等级和牌子名字，
+       `int("酷萨")` 抛 ValueError → 整条被 except 吞掉、写不出任何一行，
+       表现就是 XML 只有表头。字号/颜色改从 info[0] 取，并且全部走宽松转换。
+    """
     try:
         meta = info[0] or []
         text = str(info[1] or "")
-        who = info[2] or []
-        style = info[3] or []
-        ts = float(meta[4] or 0) / 1000.0
+        who = info[2] if isinstance(info[2], list) else []
+        ts = float(meta[4] or 0) / 1000.0 if len(meta) > 4 else 0.0
         rel = max(0.0, ts - start_ts) if ts else 0.0
-        mode = int(meta[1] if len(meta) > 1 else 1) or 1
-        size = int(style[0] if style else 25) or 25
-        color = int(style[1] if len(style) > 1 else 16777215) or 16777215
-        uid = int(who[0] or 0) if who else 0
+        mode = _rc_int(meta[1] if len(meta) > 1 else 1, 1) or 1
+        size = _rc_int(meta[2] if len(meta) > 2 else 25, 25) or 25
+        color = _rc_int(meta[3] if len(meta) > 3 else 16777215, 16777215) or 16777215
+        uid = _rc_int(who[0] if who else 0, 0)
+        # 控制字符会让整份 XML 解析失败（ET.parse 报 invalid token），先剔掉
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+        if not text:
+            return ""
         p = "%.2f,%d,%d,%d,%d,0,%d,0" % (rel, mode, size, color,
                                          int(ts * 1000) if ts else 0, uid)
         return '<d p="%s">%s</d>\n' % (p, html.escape(text, quote=False))

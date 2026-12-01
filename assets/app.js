@@ -15513,7 +15513,10 @@
       node.className = 'rp-dm';
       node.textContent = d.text;
       node.style.color = '#' + ('000000' + (d.color >>> 0).toString(16)).slice(-6);
-      node.style.fontSize = Math.max(12, Math.min(28, d.size || 25)) + 'px';
+      /* 字号按画面宽度缩放：弹幕文件里的 size 是 1920 宽下的像素值，
+         直接照搬会在一块 700px 的浮层里糊住整张脸。 */
+      var sc = Math.max(0.55, Math.min(1, (box.clientWidth || 960) / 1280));
+      node.style.fontSize = Math.max(11, Math.min(26, Math.round((d.size || 25) * sc))) + 'px';
       // 分轨道：不分配 top 的话所有弹幕都从左上角同一点飞出来，叠成一坨
       node.style.top = (4 + (rp.lane++ % 9) * 10) + '%';
       box.appendChild(node);
