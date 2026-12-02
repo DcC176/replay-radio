@@ -4728,6 +4728,27 @@ body.view-multi .col-right { display: none; }
   from { transform: translateX(0); }
   to { transform: translateX(calc(-100% - 100vw)); }
 }
+/* ---- 分P 面板（v1.9.46）----
+   挂在 #player-box 上，而不是 .pv-ctrl 里：播放页的音乐模式会把整条控制条隐藏。
+   位置取「底部居中偏上」，两种模式（普通控制条 / mv 控制条）都能用。 */
+.parts-panel {
+  position: absolute; left: 50%; bottom: 92px; transform: translateX(-50%);
+  z-index: 12; min-width: 260px; max-width: min(420px, 86%);
+  max-height: 46vh; overflow-y: auto; padding: 6px;
+  border: 1px solid var(--line-2); border-radius: 10px;
+  background: var(--panel); box-shadow: 0 14px 34px rgba(0, 0, 0, .45);
+}
+.parts-panel[hidden] { display: none; }
+.parts-panel .qn-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; text-align: left;
+}
+.parts-panel .qn-item em {
+  flex: 0 0 auto; font-style: normal; font-size: var(--fs-fine); color: var(--text-2);
+}
+.parts-panel .qn-item.on { color: var(--red); }
+.mv-parts { font-size: 11px; letter-spacing: .2px; }
+
 .fs-mask {
   position: fixed; inset: 0; z-index: 1010;
   display: flex; align-items: center; justify-content: center; padding: 24px;
@@ -4761,8 +4782,15 @@ body.view-multi .col-right { display: none; }
 .fs-note { flex: 1 1 auto; color: var(--warn, #d08b2a); font-size: var(--fs-fine); }
 .ob-login-box[hidden] { display: none; }
 .ob-login-box { margin-top: 12px; text-align: center; }
-.ob-login-qr { display: inline-block; min-height: 152px; }
+/* 二维码必须有**白底**：QRCode.js 画的是黑色方块 + 透明背景，
+   深色主题下黑点落在深色面板上等于什么都没画（用户 2026-12-02 反馈「首页看不到二维码」）。 */
+.ob-login-qr {
+  display: inline-block; width: 168px; height: 168px; padding: 8px;
+  border-radius: 10px; background: #fff; line-height: 0;
+}
 .ob-login-qr:empty { display: none; }
+.ob-login-qr img,
+.ob-login-qr canvas { display: block; width: 152px !important; height: 152px !important; }
 .ob-login-status { margin: 6px 0; font-size: 12px; color: var(--text-2); }
 .ob-bulk-open[hidden] { display: none; }
 .ob-bulk-box[hidden] { display: none; }

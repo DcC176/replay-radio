@@ -2670,6 +2670,93 @@
     markPlayingRow(seg.bvid);
   }
 
+  /* ---------------------------------------------------------- 分P 选择（v1.9.46）
+
+     回放有三种「分P」来源：频道页主播放器、播放页的音乐模式（同一支视频、另一套控制条）、
+     以及节目单。这里只做**同一个面板**，两个入口都指向它：
+       · `#btn-parts` 在播放器控制条上（频道页可见）
+       · `#mv-parts` 在播放页 mv 控制条上（音乐模式会把 .pv-ctrl 整条隐藏，所以必须有第二个入口）
+     面板本身挂在 `#player-box` 上，两种模式都能弹出来。 */
+  function partsNow() {
+    var segs = state.cycle && state.cycle.segments;
+    var seg = (segs && state.segIndex >= 0) ? segs[state.segIndex] : null;
+    if (!seg || !seg.program) return null;
+    var parts = seg.program.parts || [];
+    if (parts.length < 2) return null;          // 单P 视频不给按钮，免得占地方
+    return { seg: seg, parts: parts, page: seg.page };
+  }
+
+  function partsRender() {
+    var cur = partsNow();
+    var wrap = document.getElementById('parts-wrap');
+    var mv = document.getElementById('mv-parts');
+    var panel = document.getElementById('parts-panel');
+    var list = document.getElementById('parts-list');
+    var btn = document.getElementById('btn-parts');
+    var show = !!cur && state.view !== 'broadcast';
+    if (wrap) wrap.hidden = !show;
+    if (mv) mv.hidden = !show;
+    if (!show) {
+      if (panel) panel.hidden = true;
+      return;
+    }
+    var label = '分P ' + cur.page + '/' + cur.parts.length;
+    if (btn) btn.textContent = label;
+    if (mv) mv.textContent = label;
+    // ⚠️ 不要用 `!panel.hidden` 当条件：partsToggle 会先渲染再显示，
+    //    那时面板还是 hidden 的，列表就永远是空的（v1.9.46 首版就踩了）。
+    if (list) {
+      list.innerHTML = cur.parts.map(function (p) {
+        var on = Number(p.page) === Number(cur.page);
+        return '<li><button type="button" class="qn-item' + (on ? ' on' : '')
+          + '" data-part-cid="' + esc(p.cid) + '"' + (on ? ' aria-current="true"' : '') + '>'
+          + '<span>第 ' + esc(p.page) + ' 集 · ' + esc(p.part) + '</span>'
+          + '<em>' + fmtClock(p.duration) + '</em></button></li>';
+      }).join('');
+      var onEl = list.querySelector('.qn-item.on');
+      if (onEl && onEl.scrollIntoView) onEl.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function partsToggle(force) {
+    var panel = document.getElementById('parts-panel');
+    if (!panel || !partsNow()) return;
+    var want = (force === undefined) ? panel.hidden : !!force;
+    if (want) partsRender();
+    panel.hidden = !want;
+    ['btn-parts', 'mv-parts'].forEach(function (id) {
+      var b = document.getElementById(id);
+      if (b) b.setAttribute('aria-expanded', String(want));
+    });
+  }
+
+  /* 切分P = 把播放锚点挪到该分P 的开头（playFrom 会重算 drift 并强制重取流）。 */
+  function playPart(cid) {
+    if (!playFrom(cid, 0)) {
+      pvToast('这个分P 不在当前筛选里，换成「整个循环」再试');
+      return;
+    }
+    partsToggle(false);
+  }
+
+  function bindParts() {
+    var b1 = document.getElementById('btn-parts');
+    if (b1) b1.addEventListener('click', function (e) { e.stopPropagation(); partsToggle(); });
+    var b2 = document.getElementById('mv-parts');
+    if (b2) b2.addEventListener('click', function (e) { e.stopPropagation(); partsToggle(); });
+    var list = document.getElementById('parts-list');
+    if (list) list.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-part-cid]') : null;
+      if (b) playPart(b.getAttribute('data-part-cid'));
+    });
+    document.addEventListener('click', function (e) {
+      var panel = document.getElementById('parts-panel');
+      if (!panel || panel.hidden) return;
+      if (e.target.closest && e.target.closest('#parts-panel, #btn-parts, #mv-parts')) return;
+      partsToggle(false);
+    });
+  }
+
   function paintNowPlaying(seg, offset) {
     var p = seg.program;
     el.npCat.textContent = p.category + ' · ' + p.date;
@@ -2688,6 +2775,7 @@
     renderNext(seg);
     renderChapters();
     renderUpNext();
+    partsRender();                 // 分P 按钮文案 + 面板选中态跟着当前段走
     state.chapKey = seg.bvid + '#' + seg.page + '#' + chapterIndexNow();
   }
 
@@ -4893,6 +4981,9 @@
     }
     state.view = name;
     syncDocTitle();               // 标签页标题跟着当前板块名走
+    /* 分P 入口按视图显隐（直播间没有分P）：paintNowPlaying 只在换段时跑，
+       切板块不会触发，这里补一次，免得从录播切到直播间还留着一个按钮。 */
+    partsRender();
     if (prev !== name) {
       // 两列宽度在这 260ms 里平滑过渡（主站侧栏 404px ↔ 非直播 288px），
       // 只在切页这一下开 transition —— 常驻的话拖窗口会变得迟钝。
@@ -6151,6 +6242,7 @@
       try {
         new QRCode(el.loginQr, {
           text: d.url, width: 152, height: 152,
+          colorDark: '#000000', colorLight: '#ffffff',   // 深色主题下必须显式给白底
           correctLevel: QRCode.CorrectLevel.M
         });
       } catch (e) {
@@ -8074,6 +8166,7 @@
     } catch (e) { /* 老浏览器没有 MutationObserver：CSS 那条照常生效 */ }
 
     el.btnQpClose.addEventListener('click', function () { toggleQuality(false); });
+    bindParts();
     var chaptersClose = document.getElementById('chapters-close');
     if (chaptersClose) chaptersClose.addEventListener('click', function () { toggleChapters(false); });
     var markClose = document.getElementById('mark-close');
@@ -8704,6 +8797,7 @@
         if (d.error) { status.textContent = '获取二维码失败：' + d.error; return; }
         try {
           new QRCode(qr, {text: d.url, width: 152, height: 152,
+            colorDark: '#000000', colorLight: '#ffffff',
             correctLevel: QRCode.CorrectLevel.M});
         } catch (e) { status.textContent = '二维码渲染失败：' + e.message; return; }
         status.textContent = '用 B 站手机 App 扫码登录';
@@ -11578,11 +11672,15 @@
      建格子、单路重连、看门狗重连都会走到 startMultiCell，在那里调一次即可。 */
   function msVolApply(cell) {
     if (!cell) return;
-    var pct = msVolGet(cell.getAttribute('data-id') || '');
+    var id = cell.getAttribute('data-id') || '';
+    var pct = msVolGet(id);
     var s = cell.querySelector('.ms-vol');
     var v = cell.querySelector('video');
     if (s) s.value = String(pct);
-    if (v) { v.volume = pct / 100; v.muted = pct === 0; }
+    /* ⚠️ 隐藏（最小化）的那一路必须**保持静音**：音量档位照旧存着，但声音不能放出来。
+       以前这里只看 pct，于是「刷新开播状态」重建格子后，之前被隐藏的那一路
+       会按存档把声音重新打开 —— 用户听到的就是「隐藏的主播音量被重置/误改」。 */
+    if (v) { v.volume = pct / 100; v.muted = (pct === 0) || !!multiHidden[id]; }
   }
 
   /* 格子底栏（两个来源共用）：名字 + 状态 + 单路画质 + 音量 + 独奏/全屏/聚焦。
@@ -11860,7 +11958,8 @@
       var v = c.querySelector('video');
       var b = c.querySelector('[data-act="solo"]');
       var self = (c === cell);
-      var audible = on && self;
+      // 隐藏（最小化）的那一路即便被「独奏」扫到也不能出声
+      var audible = on && self && !multiHidden[c.getAttribute('data-id')];
       if (v) v.muted = !audible;
       if (b) {
         b.classList.toggle('on', audible);
@@ -11928,6 +12027,7 @@
     applyMultiLayout();
     var cell = document.querySelector('#multi-grid .ms-cell[data-id="' + id + '"]');
     if (cell) {
+      msVolApply(cell);                         // 隐藏期间是强制静音的，回来按存档恢复这一路的音量
       cell.classList.add('just-back');          // 回来的那格闪一下，方便定位
       setTimeout(function () { cell.classList.remove('just-back'); }, 700);
     }
@@ -12192,6 +12292,8 @@
       // 「关注的直播」下只刷名单、**不动画面墙**：走 renderMulti 会先 multiTeardown 把正在播的
       // 几路全部销毁再重连，刷新一下要黑屏好几秒 —— 而用户要的只是「状态新一点」。
       if (multiSrc === 'following') { renderMultiFollowing(true); return; }
+      // 我的板块：只刷状态，别重建（见 refreshMultiStatus 的注释）
+      if (multiSrc === 'stations') { refreshMultiStatus(); return; }
       renderMulti(true);
     });
     var qs = document.getElementById('multi-qn');
@@ -13161,6 +13263,59 @@
     if (item) item.classList.add('on');
     addFollowCell(s);
     mfNote('已加入监控墙：' + (s.uname || s.name || s.mid));
+  }
+
+  /* 「刷新开播状态」（我的板块）：名单没变就**只更新状态文案**，不重建格子。
+
+     为什么不能走 renderMulti(true)：它会 multiTeardown 把每一路都销毁重连
+     （黑屏好几秒），也会把「隐藏 / 独奏」这种只存在于运行时的状态一起抹掉 ——
+     用户 2026-12-02 反馈的「刷新后隐藏的主播又被放出声音」就是这么来的。
+     名单真的变了（新增/删除主播）才回落整墙重建。 */
+  function refreshMultiStatus() {
+    var grid = document.getElementById('multi-grid');
+    if (!grid) return;
+    var cells = [].slice.call(grid.querySelectorAll('.ms-cell'));
+    var haveIds = cells.map(function (c) { return c.getAttribute('data-id'); }).join(',');
+    var note = document.getElementById('multi-note');
+    if (note) note.textContent = '正在刷新开播状态…';
+    fetchStations().then(function (list) {
+      if (state.view !== 'multi') return;
+      var wantIds = (list || []).map(function (s) { return String(s.id); }).join(',');
+      if (wantIds !== haveIds) { renderMulti(true); return; }   // 名单变了：按原逻辑重建
+      return Promise.all(cells.map(function (cell) {
+        var id = cell.getAttribute('data-id') || '';
+        return fetch('/api/live/playinfo?station=' + encodeURIComponent(id))
+          .then(function (r) { return r.json(); })
+          .then(function (d) { return { cell: cell, d: d }; })
+          .catch(function () { return { cell: cell, d: null }; });
+      })).then(function (rows) {
+        if (state.view !== 'multi') return;
+        var offN = 0;
+        rows.forEach(function (x) {
+          var cell = x.cell, d = x.d;
+          if (!cell.isConnected || !d || d.error) return;   // 单路取失败：保持原样，别误报未开播
+          var st = cell.querySelector('[data-role="state"]');
+          var ov = cell.querySelector('.ms-off');
+          var sub = cell.querySelector('.ms-off-sub');
+          if (d.living) {
+            cell._title = d.title || cell._title;
+            if (st) { cell._manual = false; st.textContent = d.title || '直播中'; }
+            if (ov) ov.style.display = 'none';
+            /* 之前「未开播」没建过 player 的，现在开播了要真的连上去；
+               已经在播的一路**什么都不动**，避免刷新打断画面。 */
+            if (!cell._p && cell._s) startMultiCell(cell._s, cell, cell._src);
+          } else {
+            offN++;
+            if (st) st.textContent = '未开播';
+            if (sub) sub.textContent = d.title ? ('未开播 · ' + d.title) : '未开播';
+            if (ov) ov.style.display = '';
+          }
+        });
+        if (note) note.textContent = offN ? (offN + ' 路未开播') : '';
+      });
+    }).catch(function () {
+      if (note) note.textContent = '刷新失败，稍后再试';
+    });
   }
 
   function renderMulti(force) {

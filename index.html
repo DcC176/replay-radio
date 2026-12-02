@@ -1682,6 +1682,11 @@ window.__BOOT_T0 = Date.now();
         </div>
       </div>
 
+      <!-- 分P 面板：挂在 player-box 上而不是 .pv-ctrl 里 —— 播放页的音乐模式会把
+           .pv-ctrl 整条隐藏，放里面就点不到了。 -->
+      <div class="pv-pop parts-panel" id="parts-panel" role="menu" aria-label="分P" hidden>
+        <ul class="qn-list" id="parts-list"></ul>
+      </div>
       <div class="pv-ctrl" id="pv-ctrl">
         <div class="pv-progress" id="ctrl-progress" title="点击或拖动跳转">
           <div class="pv-buffer" id="ctrl-buffer"></div>
@@ -1725,6 +1730,11 @@ window.__BOOT_T0 = Date.now();
                     title="清晰度"><span id="qn-label">清晰度…</span></button>
             <div class="pv-pop pv-qnpop" id="quality-panel" role="menu"
                  aria-label="清晰度" hidden><ul class="qn-list" id="qn-list"></ul></div>
+          </span>
+          <!-- 分P：只在「回放 / 歌单」且有多个分P 时出现（直播流没有分P，按视图隐藏） -->
+          <span class="pv-popwrap" id="parts-wrap" hidden>
+            <button class="pv-ic pv-txt pv-qnbtn" id="btn-parts" type="button"
+                    aria-haspopup="menu" aria-expanded="false" title="选择分P">分P</button>
           </span>
           <!-- 倍速：与 B 站点播页一样放在清晰度右侧；直播流没有倍速，按视图隐藏 -->
           <span class="pv-ratewrap" id="rate-wrap">
@@ -1839,6 +1849,7 @@ window.__BOOT_T0 = Date.now();
               <button class="mv-btn" id="pp-prev" type="button" title="上一首">⏮</button>
               <button class="mv-btn mv-play" id="pp-toggle" type="button" title="播放 / 暂停">▶</button>
               <button class="mv-btn" id="pp-next" type="button" title="下一首">⏭</button>
+              <button class="mv-btn mv-parts" id="mv-parts" type="button" title="选择分P" hidden>分P</button>
               <button class="mv-btn" id="mv-queue-btn" type="button" title="播放列表">☰</button>
             </div>
             <div class="mv-right">
