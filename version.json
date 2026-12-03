@@ -1,10 +1,10 @@
 {
-  "version": "1.9.46",
-  "name": "ReplayRadio-v1.9.46.exe",
-  "size": 56496185,
-  "sha256": "df884f4b57fb741a624a8a70c674b7dd214b5ecd6af5442498a4027394a9346e",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.46/ReplayRadio-v1.9.46.exe",
-  "published": "2026-12-02T08:59:25Z",
-  "notes": "隐藏的监控室画面刷新后不会再自己出声；播放器加了分P 选择；首页扫码二维码补了白底，现在能看见了",
+  "version": "1.9.48",
+  "name": "ReplayRadio-v1.9.48.exe",
+  "size": 56498816,
+  "sha256": "df2b09da7503f2df3711af61006af42f60109ec1c30ee49296a36231bd67d70b",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.48/ReplayRadio-v1.9.48.exe",
+  "published": "2026-12-03T05:53:22Z",
+  "notes": "系统托盘右键菜单改为贴着光标弹出、再贴着图标上方显示，上方放不下会自动翻到下面",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
