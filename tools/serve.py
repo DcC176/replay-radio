@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.46"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.47"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -3400,9 +3400,13 @@ def _tray_api():
                         ("uID", wt.UINT), ("uFlags", wt.UINT),
                         ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON),
                         ("szTip", wt.WCHAR * 128), ("dwState", wt.DWORD),
-                        ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
+                        ("dwStateMask", wt.DWORD),                         ("szInfo", wt.WCHAR * 256),
                         ("uVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64),
                         ("dwInfoFlags", wt.DWORD)]
+
+        # 托盘菜单要按**屏幕坐标**弹出，所以得先问光标在哪
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
         _TRAY_API.update({
             "ctypes": ctypes, "wt": wt, "user32": user32, "shell32": shell32,
@@ -3417,6 +3421,7 @@ def _tray_api():
             "MF_STRING": 0, "MF_SEPARATOR": 0x0800, "MF_GRAYED": 1,
             "IMAGE_ICON": 1, "LR_LOADFROMFILE": 0x10, "LR_DEFAULTSIZE": 0x40,
             "IDI_APPLICATION": 32512,
+            "POINT": POINT,
         })
         u = user32
         u.DefWindowProcW.restype = LRESULT
@@ -3436,6 +3441,9 @@ def _tray_api():
         u.TrackPopupMenu.restype = ctypes.c_int
         u.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int,
                                      ctypes.c_int, wt.HWND, wt.LPVOID]
+        # 托盘菜单要按**屏幕坐标**弹出，所以得先问光标在哪
+        u.GetCursorPos.restype = wt.BOOL
+        u.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
         u.SetForegroundWindow.argtypes = [wt.HWND]
         u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
         u.DestroyMenu.argtypes = [wt.HMENU]
@@ -3471,7 +3479,7 @@ def _tray_menu_items():
     ]
 
 
-def _tray_popup(hwnd):
+def _tray_popup(hwnd, lparam=0):
     A = _tray_api()
     if not A:
         return
@@ -3489,8 +3497,19 @@ def _tray_popup(hwnd):
                 flags = A["MF_STRING"] | (A["MF_GRAYED"] if key == "state" else 0)
                 u.AppendMenuW(menu, flags, i, label)
         u.SetForegroundWindow(hwnd)
+        # ⚠️ x/y 必须是**屏幕坐标**，而且不能不填：以前这里写的是 (0, 0)，
+        #    菜单就固定弹在屏幕左上角（用户 2026-12-03 截图里的那个）。
+        #    TrackPopupMenu 会自己做屏幕边界修正，所以贴着右下角的光标也不会溢出。
+        x, y = 0, 0
+        pt = A["POINT"]()
+        if u.GetCursorPos(ct.byref(pt)):
+            x, y = pt.x, pt.y
+        elif lparam:
+            # 兜底：图标回调的 lParam 里也带了坐标（低 16 位 x、高 16 位 y，有符号）
+            x = ct.c_short(lparam & 0xFFFF).value
+            y = ct.c_short((lparam >> 16) & 0xFFFF).value
         cmd = u.TrackPopupMenu(menu, A["TPM_RETURNCMD"] | A["TPM_RIGHTBUTTON"],
-                               0, 0, 0, hwnd, None)
+                               x, y, 0, hwnd, None)
         u.PostMessageW(hwnd, A["WM_NULL"], 0, 0)
     finally:
         u.DestroyMenu(menu)
@@ -3521,7 +3540,7 @@ def _tray_wndproc(hwnd, msg, wparam, lparam):
         if ev in (A["WM_LBUTTONUP"], A["WM_LBUTTONDBLCLK"]):
             open_browser(service_url())
         elif ev == A["WM_RBUTTONUP"]:
-            _tray_popup(hwnd)
+            _tray_popup(hwnd, lparam)
         return 0
     if msg == WM_TRAY_EXIT:
         _tray_remove()
