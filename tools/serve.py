@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.47"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.48"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -3408,6 +3408,11 @@ def _tray_api():
         class POINT(ctypes.Structure):
             _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
+        # 问「图标现在在屏幕哪个位置」用（Shell_NotifyIconGetRect）
+        class NOTIFYICONIDENTIFIER(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND),
+                        ("uID", wt.UINT), ("guidItem", ctypes.c_byte * 16)]
+
         _TRAY_API.update({
             "ctypes": ctypes, "wt": wt, "user32": user32, "shell32": shell32,
             "kernel32": kernel32, "WNDPROC": WNDPROC, "WNDCLASSW": WNDCLASSW,
@@ -3418,10 +3423,13 @@ def _tray_api():
             "WM_LBUTTONUP": 0x0202, "WM_LBUTTONDBLCLK": 0x0203,
             "WM_RBUTTONUP": 0x0205, "WM_COMMAND": 0x0111, "WM_NULL": 0,
             "TPM_RETURNCMD": 0x0100, "TPM_RIGHTBUTTON": 0x0002,
+            "TPM_TOPALIGN": 0x0000, "TPM_RIGHTALIGN": 0x0008, "TPM_BOTTOMALIGN": 0x0020,
+            "TPM_WORKAREA": 0x10000,
+            "SPI_GETWORKAREA": 0x0030, "SM_CYMENU": 15,
             "MF_STRING": 0, "MF_SEPARATOR": 0x0800, "MF_GRAYED": 1,
             "IMAGE_ICON": 1, "LR_LOADFROMFILE": 0x10, "LR_DEFAULTSIZE": 0x40,
             "IDI_APPLICATION": 32512,
-            "POINT": POINT,
+            "POINT": POINT, "NII": NOTIFYICONIDENTIFIER,
         })
         u = user32
         u.DefWindowProcW.restype = LRESULT
@@ -3444,6 +3452,10 @@ def _tray_api():
         # 托盘菜单要按**屏幕坐标**弹出，所以得先问光标在哪
         u.GetCursorPos.restype = wt.BOOL
         u.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+        # 图标位置（用来把菜单让到图标上方，别糊在图标上）
+        shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
+        shell32.Shell_NotifyIconGetRect.argtypes = [
+            ctypes.POINTER(NOTIFYICONIDENTIFIER), ctypes.POINTER(wt.RECT)]
         u.SetForegroundWindow.argtypes = [wt.HWND]
         u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
         u.DestroyMenu.argtypes = [wt.HMENU]
@@ -3479,6 +3491,53 @@ def _tray_menu_items():
     ]
 
 
+def _tray_icon_rect():
+    """托盘图标在屏幕上的矩形；拿不到就返回 None（不抛异常）。"""
+    A = _tray_api()
+    if not A or not TRAY["hwnd"]:
+        return None
+    try:
+        ct, wt = A["ctypes"], A["wt"]
+        nii = A["NII"]()
+        nii.cbSize = ct.sizeof(A["NII"])
+        nii.hWnd = TRAY["hwnd"]
+        nii.uID = 1                    # 与 _tray_nid 里的 uID 一致
+        r = wt.RECT()
+        if A["shell32"].Shell_NotifyIconGetRect(ct.byref(nii), ct.byref(r)) != 0:
+            return None
+        return r if (r.right > r.left and r.bottom > r.top) else None
+    except Exception:
+        return None
+
+
+def _tray_menu_anchor(cx, cy):
+    """算菜单该弹在哪：默认**图标上方、右边对齐**，留 8px 间距；上方塞不下才翻到下方。
+
+    返回 (x, y, align)。用 TPM_RIGHTALIGN / TPM_*ALIGN 让 x、y 表示「右下角」或「右上角」，
+    这样不必先量出菜单尺寸 —— 菜单多宽多高由系统自己算，屏幕边界也由它夹住。
+    """
+    A = _tray_api()
+    ct, u, wt = A["ctypes"], A["user32"], A["wt"]
+    gap = 8
+    rect = _tray_icon_rect()
+    if rect is not None:
+        ax, top, bottom = rect.right, rect.top, rect.bottom
+    else:
+        ax, top, bottom = cx, cy, cy          # 拿不到图标位置：退化成「光标上方」
+    n = len([1 for k, _ in _tray_menu_items() if k != "sep"])
+    est = n * u.GetSystemMetrics(A["SM_CYMENU"]) + 12      # 菜单大致高度，只用来判“放不放得下”
+    wr = wt.RECT()
+    if (not u.SystemParametersInfoW(A["SPI_GETWORKAREA"], 0, ct.byref(wr), 0)
+            or wr.bottom <= wr.top):
+        return ax, top - gap, A["TPM_RIGHTALIGN"] | A["TPM_BOTTOMALIGN"]
+    if top - gap - est >= wr.top:                        # 上方放得下：贴着图标上沿往上弹
+        return ax, top - gap, A["TPM_RIGHTALIGN"] | A["TPM_BOTTOMALIGN"]
+    if bottom + gap + est <= wr.bottom:                  # 上方不够：翻到图标下方
+        return ax, bottom + gap, A["TPM_RIGHTALIGN"] | A["TPM_TOPALIGN"]
+    # 上下都塞不下（极小屏 / 超大缩放）：仍贴上，剩下的交给系统夹进工作区
+    return ax, top - gap, A["TPM_RIGHTALIGN"] | A["TPM_BOTTOMALIGN"]
+
+
 def _tray_popup(hwnd, lparam=0):
     A = _tray_api()
     if not A:
@@ -3497,18 +3556,19 @@ def _tray_popup(hwnd, lparam=0):
                 flags = A["MF_STRING"] | (A["MF_GRAYED"] if key == "state" else 0)
                 u.AppendMenuW(menu, flags, i, label)
         u.SetForegroundWindow(hwnd)
-        # ⚠️ x/y 必须是**屏幕坐标**，而且不能不填：以前这里写的是 (0, 0)，
-        #    菜单就固定弹在屏幕左上角（用户 2026-12-03 截图里的那个）。
-        #    TrackPopupMenu 会自己做屏幕边界修正，所以贴着右下角的光标也不会溢出。
-        x, y = 0, 0
+        # ⚠️ x/y 必须是**屏幕坐标**：以前这里写死 (0, 0)，菜单就钉在屏幕左上角。
+        #    现在按「光标位置 + 图标位置」算：默认弹在图标上方、右边对齐、留 8px 间距，
+        #    上方放不下才翻到下方（见 _tray_menu_anchor），保证不压住托盘图标本身。
+        cx, cy = 0, 0
         pt = A["POINT"]()
         if u.GetCursorPos(ct.byref(pt)):
-            x, y = pt.x, pt.y
+            cx, cy = pt.x, pt.y
         elif lparam:
             # 兜底：图标回调的 lParam 里也带了坐标（低 16 位 x、高 16 位 y，有符号）
-            x = ct.c_short(lparam & 0xFFFF).value
-            y = ct.c_short((lparam >> 16) & 0xFFFF).value
-        cmd = u.TrackPopupMenu(menu, A["TPM_RETURNCMD"] | A["TPM_RIGHTBUTTON"],
+            cx = ct.c_short(lparam & 0xFFFF).value
+            cy = ct.c_short((lparam >> 16) & 0xFFFF).value
+        x, y, align = _tray_menu_anchor(cx, cy)
+        cmd = u.TrackPopupMenu(menu, A["TPM_RETURNCMD"] | A["TPM_RIGHTBUTTON"] | align,
                                x, y, 0, hwnd, None)
         u.PostMessageW(hwnd, A["WM_NULL"], 0, 0)
     finally:
