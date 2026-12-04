@@ -1,10 +1,10 @@
 {
-  "version": "1.9.48",
-  "name": "ReplayRadio-v1.9.48.exe",
-  "size": 56498816,
-  "sha256": "df2b09da7503f2df3711af61006af42f60109ec1c30ee49296a36231bd67d70b",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.48/ReplayRadio-v1.9.48.exe",
-  "published": "2026-12-03T05:53:22Z",
-  "notes": "系统托盘右键菜单改为贴着光标弹出、再贴着图标上方显示，上方放不下会自动翻到下面",
+  "version": "1.9.49",
+  "name": "ReplayRadio-v1.9.49.exe",
+  "size": 56502165,
+  "sha256": "42dd55fe82a3daccb46132677bd20b0897628a16068d9b4ae825454fe108acc4",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.49/ReplayRadio-v1.9.49.exe",
+  "published": "2026-12-04T04:49:00Z",
+  "notes": "DD 板块因不可抗力下线，入口会落到录播；监控室刷新开播状态改为合并请求并加冷却，减少被限流",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
