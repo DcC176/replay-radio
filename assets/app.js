@@ -680,13 +680,14 @@
     // 文案也直接取标签文字，以后增删或改名板块都不用再维护第二份名单。
     Array.prototype.forEach.call(document.querySelectorAll('.tab[data-view]'), function (tab) {
       var v = tab.getAttribute('data-view');
-      if (!v) return;
+      if (!v || tab.hidden) return;          // 已下线的板块（DD）不进下拉，见 setView 的说明
       var o = document.createElement('option');
       o.value = v;
       o.textContent = (tab.textContent || v).trim();
       sel.appendChild(o);
     });
     sel.value = store.get('xl_default_view', 'live');
+    if (!sel.value) sel.value = 'live';      // 存的是已下线板块（如 dd）：回落到录播
   }
 
   /* 只绑事件、不填选项：填充交给 renderSettings() 里的 syncDefaultViewUI()，
@@ -3019,6 +3020,10 @@
           + '所有内容版权归 UP 主所有，播放与弹幕均由 B 站官方嵌入播放器提供。</p>'
       ].join('')),
 
+      block('DD 板块', [
+        '<p>因不可抗力，DD板块可能暂时（永久）离开了我们。</p>'
+      ].join('')),
+
       block('频道怎么工作', [
         '<p>频道排片不是一份固定列表，而是时间的纯函数：</p>',
         '<p><code>position = ((now - epoch) + drift) mod cycleLength</code></p>',
@@ -4969,6 +4974,21 @@
 
   function setView(name) {
     if (VIEWS.indexOf(name) < 0) name = 'live';
+    /* DD 板块因不可抗力下线（2026-12-04）：标签已 hidden，但直达 #/dd、旧设置里的
+       默认板块、收藏的链接都还可能把它送进来 —— 统一落到别的板块并提示一句。
+       ⚠️ DD 的页面结构（#view-dd）、样式（.dd-*）、接口（/api/dd/*）、
+       bindDD / ddSubLoad 全部**原样保留**；恢复时去掉 index.html 标签上的 hidden
+       与本段守卫即可。 */
+    if (name === 'dd') {
+      var fb = store.get('xl_default_view', 'live');
+      name = (fb !== 'dd' && VIEWS.indexOf(fb) >= 0) ? fb : 'live';
+      if (/#\/dd\b/.test(location.hash)) {
+        history.replaceState(null, '', '#/' + name);     // 别把 #/dd 留在地址栏里
+      }
+      setTimeout(function () {
+        pvToast('因不可抗力，DD板块可能暂时（永久）离开了我们');
+      }, 260);
+    }
     closeLampPanel();          // 切页时浮层不要悬在半空（它挂在 header 外，不会随内容消失）
     if (typeof emojiClose === 'function') emojiClose();
     var prev = state.view;
@@ -9636,7 +9656,7 @@
         BD.busy = false;
         if (state.view !== 'board' || !BD.room) return;
         if (BD.timer) clearTimeout(BD.timer);
-        BD.timer = setTimeout(bdPoll, BD.err ? 2600 : 1200);
+        BD.timer = setTimeout(bdPoll, BD.err ? 5000 : 2000);
       });
   }
 
@@ -12444,8 +12464,11 @@
   function chatPoll(room) {
     var f = chatFeeds[room];
     if (!f) return;
+    /* 间隔从 1.2 秒放宽到 2.4 秒：服务端 ring 缓存 + since 增量保证不丢条目，
+       只是"一次多出几条"，读起来没差别；但 6 路格子的本机请求量直接砍一半，
+       连带 B 站弹幕 WS 的重连风暴也少一半（412 主要来自 WS 侧，见 _chat_worker）。 */
     if (document.hidden) {
-      chatTimers[room] = setTimeout(function () { chatPoll(room); }, 3000);
+      chatTimers[room] = setTimeout(function () { chatPoll(room); }, 5000);
       return;
     }
     fetch('/api/live/chat/recent?room=' + encodeURIComponent(room) + '&since=' + f.since)
@@ -12478,7 +12501,7 @@
       .then(function () {
         if (!chatFeeds[room]) return;
         chatTimers[room] = setTimeout(function () { chatPoll(room); },
-                                       f.err ? 3200 : 1200);
+                                       f.err ? 6000 : 2400);
       });
   }
 
@@ -13271,51 +13294,90 @@
      （黑屏好几秒），也会把「隐藏 / 独奏」这种只存在于运行时的状态一起抹掉 ——
      用户 2026-12-02 反馈的「刷新后隐藏的主播又被放出声音」就是这么来的。
      名单真的变了（新增/删除主播）才回落整墙重建。 */
+  var msRefreshAt = 0;             // 上次刷新完成的时刻（冷却用）
+  var msRefreshBusy = false;       // 进行中：重复点击直接丢掉（合并请求）
+  var MS_REFRESH_GAP = 4000;       // 手动刷新冷却（毫秒）
+
   function refreshMultiStatus() {
     var grid = document.getElementById('multi-grid');
     if (!grid) return;
+    var note = document.getElementById('multi-note');
+    var btn = document.getElementById('multi-refresh');
+    if (msRefreshBusy) return;                       // 一轮没回来就不再发第二个请求
+    var left = MS_REFRESH_GAP - (Date.now() - msRefreshAt);
+    if (left > 0) {
+      if (note) note.textContent = '刚刚已刷新，' + Math.ceil(left / 1000) + ' 秒后可再刷';
+      return;
+    }
+    msRefreshBusy = true;
+    if (btn) btn.disabled = true;
+    if (note) note.textContent = '正在刷新开播状态…';
     var cells = [].slice.call(grid.querySelectorAll('.ms-cell'));
     var haveIds = cells.map(function (c) { return c.getAttribute('data-id'); }).join(',');
-    var note = document.getElementById('multi-note');
-    if (note) note.textContent = '正在刷新开播状态…';
+    function done(msg) {
+      msRefreshBusy = false;
+      msRefreshAt = Date.now();
+      if (btn) btn.disabled = false;
+      if (note && msg !== undefined) note.textContent = msg;
+    }
     fetchStations().then(function (list) {
-      if (state.view !== 'multi') return;
+      if (state.view !== 'multi') { done(''); return; }
       var wantIds = (list || []).map(function (s) { return String(s.id); }).join(',');
-      if (wantIds !== haveIds) { renderMulti(true); return; }   // 名单变了：按原逻辑重建
-      return Promise.all(cells.map(function (cell) {
-        var id = cell.getAttribute('data-id') || '';
-        return fetch('/api/live/playinfo?station=' + encodeURIComponent(id))
-          .then(function (r) { return r.json(); })
-          .then(function (d) { return { cell: cell, d: d }; })
-          .catch(function () { return { cell: cell, d: null }; });
-      })).then(function (rows) {
-        if (state.view !== 'multi') return;
-        var offN = 0;
-        rows.forEach(function (x) {
-          var cell = x.cell, d = x.d;
-          if (!cell.isConnected || !d || d.error) return;   // 单路取失败：保持原样，别误报未开播
-          var st = cell.querySelector('[data-role="state"]');
-          var ov = cell.querySelector('.ms-off');
-          var sub = cell.querySelector('.ms-off-sub');
-          if (d.living) {
-            cell._title = d.title || cell._title;
-            if (st) { cell._manual = false; st.textContent = d.title || '直播中'; }
-            if (ov) ov.style.display = 'none';
-            /* 之前「未开播」没建过 player 的，现在开播了要真的连上去；
-               已经在播的一路**什么都不动**，避免刷新打断画面。 */
-            if (!cell._p && cell._s) startMultiCell(cell._s, cell, cell._src);
-          } else {
-            offN++;
-            if (st) st.textContent = '未开播';
-            if (sub) sub.textContent = d.title ? ('未开播 · ' + d.title) : '未开播';
-            if (ov) ov.style.display = '';
-          }
-        });
-        if (note) note.textContent = offN ? (offN + ' 路未开播') : '';
+      if (wantIds !== haveIds) {                 // 名单变了才整墙重建（否则只刷状态）
+        msRefreshBusy = false; msRefreshAt = 0;
+        renderMulti(true);
+        return;
+      }
+      /* 一次性把整面墙的状态问回来：以前是每格各发一个 /api/live/playinfo，
+         6 路连点 5 次 = 30 个请求并发出 B 站，正是 412 的来源（见 api_live_batch）。
+         有房间号的按房间查（服务端 15 秒缓存），没有的按 mid（30 秒缓存）。 */
+      var rooms = [], sids = [], keyOf = {};
+      cells.forEach(function (cell) {
+        var s0 = cell._s || {};
+        var sid = cell.getAttribute('data-id') || '';
+        var room = String((cell._src && cell._src.info && cell._src.info.room_id)
+                          || s0.room || '');
+        if (/^\d+$/.test(room)) { rooms.push(room); keyOf[sid] = room; }
+        else { sids.push(s0.id || sid); keyOf[sid] = String(s0.id || sid); }
       });
-    }).catch(function () {
-      if (note) note.textContent = '刷新失败，稍后再试';
-    });
+      return fetch('/api/live/batch?rooms=' + encodeURIComponent(rooms.join(','))
+                   + '&stations=' + encodeURIComponent(sids.join(',')))
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (state.view !== 'multi') { done(''); return; }
+          var byKey = {};
+          ((d && d.list) || []).forEach(function (x) { byKey[String(x.id)] = x; });
+          var offN = 0, errN = 0, limited = false;
+          cells.forEach(function (cell) {
+            var d2 = byKey[keyOf[cell.getAttribute('data-id')]];
+            if (!cell.isConnected || !d2) { errN++; return; }
+            if (d2.error) {
+              errN++;
+              if (/412|限流|banned/.test(d2.error)) limited = true;
+              return;                            // 单路失败：保留原状态，别误报未开播
+            }
+            var st = cell.querySelector('[data-role="state"]');
+            var ov = cell.querySelector('.ms-off');
+            var sub = cell.querySelector('.ms-off-sub');
+            if (d2.living) {
+              cell._title = d2.title || cell._title;
+              if (st) { cell._manual = false; st.textContent = d2.title || '直播中'; }
+              if (ov) ov.style.display = 'none';
+              /* 之前「未开播」没建过 player 的，现在开播了要真的连上去；
+                 已经在播的一路**什么都不动**，避免刷新打断画面。 */
+              if (!cell._p && cell._s) startMultiCell(cell._s, cell, cell._src);
+            } else {
+              offN++;
+              if (st) st.textContent = '未开播';
+              if (sub) sub.textContent = d2.title ? ('未开播 · ' + d2.title) : '未开播';
+              if (ov) ov.style.display = '';
+            }
+          });
+          if (limited) done('B 站限流中，已保留上次状态 · 约 1 分钟后再试');
+          else if (errN) done('已完成（' + errN + ' 路取状态失败，保留原样）');
+          else done(offN ? (offN + ' 路未开播') : '刚刚已刷新');
+        });
+    }).catch(function () { done('刷新失败，稍后再试'); });
   }
 
   function renderMulti(force) {

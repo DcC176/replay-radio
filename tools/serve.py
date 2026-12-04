@@ -1107,7 +1107,7 @@ STATIONLESS_OK = (
     "/api/feedback", "/api/feedback/conf",   # 反馈是本机功能，与主播无关
     # 监控室的推荐/工会/Danmist/按房间弹幕都不依赖注册表
     "/api/live/recommend", "/api/live/guilds", "/api/live/guild",
-    "/api/live/chat/recent", "/api/live/chat/stop",
+    "/api/live/chat/recent", "/api/live/chat/stop", "/api/live/batch",
     "/api/live/board", "/api/live/board/read", "/api/live/song",
     "/api/vtbs/status", "/api/vtbs/refresh", "/api/vtbs/profile",
     "/api/guild/add", "/api/live/guild/refresh", "/api/danmist/status", "/api/danmist/start",
@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.48"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.49"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -5820,9 +5820,23 @@ _LIVE_HLS_CACHE = {}
 LIVE_HLS_TTL = 60
 
 
+_LIVE_INFO_CACHE = {}          # room -> (ts, data)
+LIVE_INFO_TTL = 15.0           # 开播状态 15 秒内不重复问接口
+
+
 def _live_room_info(room):
-    """按房间号取权威开播状态（get_info 不需要登录，也不受新版流影响）。"""
+    """按房间号取权威开播状态（get_info 不需要登录，也不受新版流影响）。
+
+    ⚠️ 15 秒缓存：监控室「刷新开播状态」是用户会连点的按钮，原来每点一次、
+       每一路都各打一次 get_info —— 6 路连点 5 次就是 30 次 B 站请求，
+       这正是 412 的主要来源。开播/下播不会在 15 秒尺度内反复横跳，
+       缓存对「及时性」没有可感知影响，但能把连点压成 1 次。
+    """
     room = str(room or "")
+    now = time.time()
+    hit = _LIVE_INFO_CACHE.get(room)
+    if hit and now - hit[0] < LIVE_INFO_TTL:
+        return hit[1]
     d = bili_get("%s?room_id=%s" % (LIVE_ROOM_INFO_API, urllib.parse.quote(room)),
                  "https://live.bilibili.com/%s" % room, fallback_anon=True)
     if d.get("code") != 0:
@@ -5834,11 +5848,16 @@ def _live_room_info(room):
         start = int(x.get("live_time") or 0)
     except (TypeError, ValueError):
         start = 0
-    return {"uid": str(x.get("uid") or ""), "room_id": str(x.get("room_id") or room),
-            "living": int(x.get("live_status") or 0) == 1,
-            "title": x.get("title") or "", "area": x.get("area_name") or "",
-            "cover": x.get("keyframe") or x.get("user_cover") or "",
-            "online": int(x.get("online") or 0), "start": start}
+    out = {"uid": str(x.get("uid") or ""), "room_id": str(x.get("room_id") or room),
+           "living": int(x.get("live_status") or 0) == 1,
+           "title": x.get("title") or "", "area": x.get("area_name") or "",
+           "cover": x.get("keyframe") or x.get("user_cover") or "",
+           "online": int(x.get("online") or 0), "start": start}
+    _LIVE_INFO_CACHE[room] = (now, out)
+    if len(_LIVE_INFO_CACHE) > 80:             # 房间数是常驻的少量，顺手清过期的
+        for k in [k2 for k2, v in _LIVE_INFO_CACHE.items() if now - v[0] > LIVE_INFO_TTL]:
+            _LIVE_INFO_CACHE.pop(k, None)
+    return out
 
 
 def _live_hls_url(room, qn):
@@ -6771,6 +6790,9 @@ def _kick_follow_refresh():
     return True
 
 
+FOLLOW_FORCE_GAP = 20        # 连点「刷新开播状态」的最小间隔（秒）
+
+
 def api_following_live(force=False):
     """关注列表里正在直播的主播。
 
@@ -6791,6 +6813,11 @@ def api_following_live(force=False):
         if not FOLLOW_CACHE["list"]:
             _follow_disk_load()
     old = FOLLOW_CACHE["list"]
+    # 连点刷新：20 秒内的第二次不再穿透到 B 站（1465 位关注 = 十几批请求，
+    # 连点三下就够触发 412）。语义不变 —— 拿到的仍是「最多 20 秒前」的那份，
+    # 前端也会提示「刚刚已刷新」。
+    if force and old and now - float(FOLLOW_CACHE.get("force_at") or 0) < FOLLOW_FORCE_GAP:
+        force = False
     if old:
         _vtbs_attach(old)          # 粉丝数 / 签名（vtbs 资料层；取不到就原样返回）
     if old and not force:
@@ -6804,6 +6831,8 @@ def api_following_live(force=False):
         return 200, {"list": old, "cached": True, "stale": True, "refreshing": True,
                      "age": int(now - FOLLOW_CACHE["at"])}
     t0 = time.time()
+    if force:
+        FOLLOW_CACHE["force_at"] = now        # 记下这次真的打了 B 站
     try:
         # 手动刷新（force）= 重新读关注关系，不再用半小时前的 uid 名单
         live = _follow_live_fetch(force_uids=bool(force))
@@ -8364,6 +8393,37 @@ def api_live_resolve(query):
                  "online": live.get("online"), "face": live.get("face")}
 
 
+def api_live_batch(query):
+    """监控室「刷新开播状态」：**一次请求**拿多路状态。
+
+    ?stations=1,2,3  按主播 mid（走 fetch_live_for_cached，30 秒缓存）
+    ?rooms=1,2,3     按房间号（走 playinfo_by_room → 15 秒缓存）
+
+    为什么要有这个接口：原来前端对每一格各发一次 /api/live/playinfo，
+    6 路连点 5 次 = 30 个 HTTP 请求 + 最多 30 次 B 站接口调用，而且并发出去；
+    B 站对「短时间同 IP 的并发请求」最敏感，撞 412 的就是这种形态。
+    合并在一个请求里 + 复用缓存后，同一场景降到 1 个 HTTP 请求、0 次额外 B 站调用。
+    单路失败只标 error，不影响其它路（业务语义与原逐格刷新一致：失败保留原状态）。
+    """
+    sids = [x for x in (query.get("stations", [""])[0] or "").split(",") if x.isdigit()][:12]
+    rooms = [x for x in (query.get("rooms", [""])[0] or "").split(",") if x.isdigit()][:12]
+    out = []
+    for sid in sids:
+        try:
+            live = fetch_live_for_cached(sid)
+            out.append({"id": sid, "mid": sid, "room_id": str(live.get("room_id") or ""),
+                        "living": bool(live.get("living")),
+                        "title": live.get("title") or "",
+                        "online": live.get("online") or 0})
+        except Exception as e:
+            out.append({"id": sid, "mid": sid, "error": bili_err(e)[:80]})
+    for r in rooms:
+        d = playinfo_by_room(r)
+        d["id"] = r
+        out.append(d)
+    return 200, {"ok": True, "list": out}
+
+
 def api_live_playinfo(query):
     """直播间画面信息：是否开播 + 可选清晰度。前端据此决定要不要接管播放器。
 
@@ -9320,6 +9380,7 @@ def _chat_worker(sid, room=None):
         _CUR.station = {"id": sid, "room": str(room), "mid": ""}
     else:
         _CUR.station = find_station(sid)  # 后台线程：不绑就会连到主站房间去
+    fails = 0                    # 连续失败次数（重连退避用，连上就归零）
     try:
         while True:
             with CHAT_LOCK:
@@ -9342,6 +9403,7 @@ def _chat_worker(sid, room=None):
                 sock = _ws_handshake(host, port, "/sub", {
                     "Origin": "https://live.bilibili.com", "User-Agent": UA, "Cookie": ck})
                 st["worker"]["logged_err"] = ""      # 连上了：下次失败照常记日志
+                fails = 0                            # 连上就清零，退避不会一直累加
                 _ws_send(sock, _bili_pack(json.dumps({
                     "uid": self_uid(), "roomid": int(cur_room()), "proto_ver": 2,
                     "buvid": bili_buvid3(), "platform": "web", "clientver": "1.14.3",
@@ -9381,7 +9443,15 @@ def _chat_worker(sid, room=None):
                         sock.close()
                     except Exception:
                         pass
-            time.sleep(3)                 # 重连间隔
+            # 重连退避：原来固定 3 秒 —— 撞 412 时 6 路就等于 2 次/秒的**持续请求**，
+            # 只会把风控窗口越撑越长（412 的惩罚按持续请求算）。改成 3→6→12→24→48→60，
+            # 连上归零；直播域还在 412 冷却里就按剩余冷却时间等，别主动去撞。
+            fails += 1
+            wait = min(60.0, 3.0 * (2 ** (fails - 1)))
+            left = ban_left("https://api.live.bilibili.com/")
+            if left > 0:
+                wait = max(wait, min(60.0, left))
+            time.sleep(wait)
     finally:
         st["worker"]["running"] = False
 
@@ -11689,6 +11759,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_feedback_conf())
         if parsed.path == "/api/live/playinfo":
             return self._json(*api_live_playinfo(q))
+        if parsed.path == "/api/live/batch":
+            return self._json(*api_live_batch(q))
         if parsed.path == "/api/live/resolve":
             return self._json(*api_live_resolve(q))
         if parsed.path == "/api/following/live":
