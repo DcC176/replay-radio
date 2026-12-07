@@ -4244,10 +4244,15 @@
       var meta = [];
       if (s.mid) meta.push('UID ' + s.mid);
       if (s.room) meta.push('房间 ' + s.room);
-      // 来源 ID 藏在嵌套的 series 里（/api/stations 给的是 station_head 的结构），
-      // 顶层那个 series_id 是另一条负载的形状 —— 两处都认，免得永远显示「自动发现」
-      var srcId = s.series_id || (s.series && s.series.id) || '';
-      meta.push(srcId ? ('来源 ' + srcId + '（已指定）') : '来源自动发现');
+      // /api/stations 给的是 station_head 结构：来源 ID 在 series.id 里，
+      // 是否「手填」要看 series.source（config / auto / pending）——
+      // 只看「有没有 id」会把自动发现到的也标成「已指定」（issue #2）。
+      var srcId = (s.series && s.series.id) || s.series_id || '';
+      var srcManual = ((s.series && s.series.source) || '') === 'config'
+        || (!s.series && !!s.series_id);
+      meta.push(srcId
+        ? ('来源 ' + srcId + (srcManual ? '（已指定）' : '（自动发现）'))
+        : '来源自动发现');
       /* 名与元信息分两行 —— 原来挤在一行时，UID/房间号那串没有宽度约束，
          会把主播名压到几乎看不见（自定义 UID 变长后更明显）。
          行首那个圆点本身就是 <input type="color">，点一下就能改这位的板块色；
@@ -4532,7 +4537,10 @@
     var nm = nmEl ? (nmEl.value || '').trim() : '';
     if (nm) { body.name = nm; body.short = nm; }
     var sid = (sel.value || '').trim();
-    if (sid) body.series_id = sid;      // 留空 = 自动发现（v2 语义）
+    /* ⚠️ 必须**无条件**带上 series_id：以前只在非空时才发，于是「选自动 + 保存」
+       的请求里根本没有这个键，服务端按「没传就不动」处理 —— 旧的 series_id 永远
+       留在文件里，页面还提示「已保存」。空串是合法的「回到自动发现」（见 _station_field）。 */
+    body.series_id = sid;
     var acc = document.getElementById('st-accent');
     if (acc && acc.value) body.accent = acc.value;   // 检测时自动取的，用户改过就用改过的
     stTip('正在保存…');
@@ -6091,8 +6099,8 @@
     return n > 1 ? n + ' 个分P' : fmtDur(p.duration);
   }
 
-  function loadStatus(refresh) {
-    if (statusState.loading) return;
+  function loadStatus(refresh, done) {
+    if (statusState.loading) { if (done) done(true); return; }
     statusState.loading = true;
     el.statusLoading.hidden = false;
     el.statusLoading.textContent = '正在获取最新状态…';
@@ -6111,6 +6119,7 @@
         statusState.data = d;
         statusState.loading = false;
         renderStatus();
+        if (done) done(true);
       })
       .catch(function (e) {
         clearTimeout(timer);
@@ -6121,6 +6130,7 @@
           + '<br><br>请确认通过 <code>启动.bat</code> 打开页面（本机服务未启动时无法取数据）。'
           + '</div></div>';
         el.statusFoot.innerHTML = '<span>—</span>';
+        if (done) done(false);
       });
   }
 
@@ -8770,13 +8780,36 @@
       refreshStatus();
       setInterval(tick, CFG.tickMs);
 
-      // 状态按钮的红点：页面加载后先静静问一次开播状态；
-      // 之后每分钟轮询一次，只在「在播」或有新投稿时亮起来 —— 不做弹窗骚扰。
-      loadStatus(false);
-      setInterval(function () {
-        if (statusState.open) return;   // 面板开着时由用户手动刷新，避免抢焦点
-        loadStatus(false);
-      }, 60000);
+      /* 状态按钮的红点 / 弹窗：**15 秒一轮**（用户要求），但不是死板的 15 秒：
+         · 错峰：每轮再加 0~4 秒随机抖动 —— 多开几个窗口、或同机跑两个实例时，
+           不会在同一秒一起打同一个接口（412 往往是"并发撞"出来的）；
+         · 防抖：上一轮还没回来就跳过；离上次成功不足 6 秒不发新请求；
+         · 退避：失败按 15→30→60→120→240 秒（封顶 5 分钟）翻倍，成功即归零；
+           412 冷却期内 B 站本来也会拒，退避能少撞几十次；
+         · 后台标签页暂停，切回来立刻补一次（避免"切回来还显示 20 分钟前的状态"）。 */
+      var STATUS_POLL = 15000;
+      var STATUS_MAX = 300000;
+      var statusFails = 0, statusLastAt = 0, statusTimer = 0;
+      function statusSchedule(ms) {
+        var base = ms || Math.min(STATUS_POLL * Math.pow(2, statusFails), STATUS_MAX);
+        var wait = base + Math.round(Math.random() * Math.min(4000, base * 0.25));
+        if (statusTimer) clearTimeout(statusTimer);
+        statusTimer = setTimeout(statusPoll, wait);
+      }
+      function statusPoll() {
+        if (document.hidden) { statusSchedule(STATUS_POLL); return; }     // 后台不轮
+        if (Date.now() - statusLastAt < 6000) { statusSchedule(6000); return; }
+        loadStatus(false, function (ok) {
+          statusLastAt = Date.now();
+          statusFails = ok ? 0 : Math.min(statusFails + 1, 5);
+          statusSchedule();
+        });
+      }
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && Date.now() - statusLastAt > STATUS_POLL) statusPoll();
+      });
+      loadStatus(false, function (ok) { statusLastAt = Date.now(); statusFails = ok ? 0 : 1; });
+      statusSchedule();
     });
   }
 

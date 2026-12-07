@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.49"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.50"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -5880,8 +5880,17 @@ def _live_hls_url(room, qn):
     p = (((d.get("data") or {}).get("playurl_info") or {}).get("playurl") or {})
     desc = {int(g.get("qn") or 0): g.get("desc") or ""
             for g in (p.get("g_qn_desc") or [])}
+    best = None
     for st in (p.get("stream") or []):
+        # ⚠️ 只看 http_hls。以前这里按「第一个 avc」取，而 stream[0] 常常是
+        #    http_stream/flv —— 于是所谓"HLS 兜底"拿回来的还是同一个 FLV 地址，
+        #    FLV 打不开的房间就永远兜不到 HLS（HLS / fMP4 房间黑屏的根因）。
+        if str(st.get("protocol_name") or "") != "http_hls":
+            continue
         for fm in (st.get("format") or []):
+            kind = str(fm.get("format_name") or "")
+            # fMP4（新版房间主流，起播更快）优先，其次 TS
+            rank = 0 if kind == "fmp4" else (1 if kind == "ts" else 2)
             for co in (fm.get("codec") or []):
                 if str(co.get("codec_name") or "") != "avc":
                     continue
@@ -5889,17 +5898,19 @@ def _live_hls_url(room, qn):
                 base = co.get("base_url") or ""
                 if not infos or not base:
                     continue
+                if best is not None and rank >= best[0]:
+                    continue
                 u = infos[0]
-                full = (u.get("host") or "") + base + (u.get("extra") or "")
-                cur = int(co.get("current_qn") or qn)
-                acc = [int(x) for x in (co.get("accept_qn") or []) if str(x).isdigit()]
-                out = {"at": now, "qn": qn, "kind": "hls", "url": full,
-                       "current_qn": cur,
-                       "qualities": [{"qn": q, "desc": desc.get(q) or str(q)}
-                                     for q in acc]}
-                _LIVE_HLS_CACHE[room] = out
-                return out
-    raise RuntimeError("新版取流没有可用的 H.264 通道")
+                best = (rank, (u.get("host") or "") + base + (u.get("extra") or ""), kind,
+                        int(co.get("current_qn") or qn),
+                        [int(x) for x in (co.get("accept_qn") or []) if str(x).isdigit()])
+    if best is None:
+        raise RuntimeError("新版取流没有可用的 H.264 通道")
+    _rank, full, kind, cur, acc = best
+    out = {"at": now, "qn": qn, "kind": kind, "url": full, "current_qn": cur,
+           "qualities": [{"qn": q, "desc": desc.get(q) or str(q)} for q in acc]}
+    _LIVE_HLS_CACHE[room] = out
+    return out
 
 
 def _fill_live_stream(out, room, qn):
@@ -8477,6 +8488,28 @@ def api_live_playinfo(query):
     return 200, out
 
 
+class _HeadStream:
+    """探测时读掉的头几字节要补回去（上层按 read1/read 读，不能丢）。"""
+
+    def __init__(self, head, raw):
+        self._head = head or b""
+        self._raw = raw
+
+    def read(self, n=-1):
+        if self._head:
+            out, self._head = self._head, b""
+            return out
+        return self._raw.read(n)
+
+    read1 = read
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+
 def _open_live_stream(room, qn):
     """打开一路直播字节流：先 FLV（老接口），失败再 HLS→ffmpeg 转 FLV。
 
@@ -8490,7 +8523,18 @@ def _open_live_stream(room, qn):
             "User-Agent": UA, "Referer": "https://live.bilibili.com/%s" % room,
             "Accept": "*/*",
         })
-        return urlopen(req, 30), None, ""
+        r = urlopen(req, 30)
+        # ⚠️ 必须验 FLV 签名：CDN 有时回 200 + 一段错误页/空响应，直接当流用会
+        #    「连上了但永远黑屏」，而且永远不会走到下面的 HLS 兜底 —— HLS/fMP4
+        #    房间碰到过期 FLV 地址时就是这种表现。
+        head = r.read(9)
+        if head[:3] == b"FLV":
+            return _HeadStream(head, r), None, ""
+        try:
+            r.close()
+        except Exception:
+            pass
+        raise RuntimeError("FLV 响应不是有效流（前 8 字节 %r）" % (head[:8],))
     except Exception as e1:
         try:
             h = _live_hls_url(room, qn)
@@ -11443,6 +11487,10 @@ def fetch_live():
     return fetch_live_for(cur_mid())
 
 
+BOARD_TTL = 12.0               # 「主播状态」快照有效期（秒）
+BOARD_REFRESH_GAP = 5.0        # 手动刷新的最小间隔（秒）
+
+
 def api_status_board(refresh=False):
     """右下角「主播状态」弹窗的数据源。
 
@@ -11463,6 +11511,18 @@ def api_status_board(refresh=False):
     with STATUS_LOCK:
         bucket = STATUS_CACHE.setdefault(sid, {"at": 0.0, "data": None})
         hit = bucket["data"]
+        age = time.time() - float(bucket["at"] or 0)
+    # 15 秒轮询 + 「打开面板就现取」会让同一份快照被反复问接口，正是 412 的来源：
+    #   · 非强制请求 12 秒内直接复用 —— 15 秒轮询下等于「一轮一个接口调用」，
+    #     多个窗口/两个标签页也会合并成一次；
+    #   · 强制刷新（点「刷新」/展开面板）5 秒内也只给上一次的结果，
+    #     连点按钮不会变成连点 B 站。
+    if hit and (age < BOARD_TTL or (refresh and age < BOARD_REFRESH_GAP)):
+        cached = dict(hit)
+        cached["cached"] = True
+        if refresh and age >= BOARD_TTL:
+            cached["throttled"] = True
+        return 200, cached
 
     # ① 优先用 WS 推来的状态（一次 HTTP 都不发）；不新鲜才回退到接口
     ws = None if refresh else live_ws_hit()

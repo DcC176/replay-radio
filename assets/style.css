@@ -56,6 +56,9 @@ html[data-theme="light"] { color-scheme: light; }
                                                   12.5px 的说明文字（#stat / 时间戳）读不清 */
   --red: #ff3b4e;
   --red-soft: rgba(255, 59, 78, .14);
+  /* 深色底（如「直播中」胶囊的深红）上的字色：两套主题都固定白字，
+     不能用 --on-red —— 那个变量跟着**主播 accent** 算，浅色 accent 下会变成近黑色。 */
+  --on-dark: #ffffff;
   --radius: 14px;
   /* 字号阶梯：只留 6 档，相邻档至少差 1px，并且**靠字重和颜色一起分层**。
      改之前 CSS 里有 21 个字号，其中 10 / 10.5 / 11 / 11.5 / 12 / 12.5 / 13
@@ -109,6 +112,7 @@ html[data-theme="light"] { color-scheme: light; }
   --red: #d81e33;
   --red-soft: rgba(216, 30, 51, .10);
   --on-red: #ffffff;
+  --on-dark: #ffffff;
   --sb-thumb: rgba(0, 0, 0, .18);          /* 滑块在浅底上要变深，否则看不见 */
   --sb-thumb-hover: rgba(0, 0, 0, .34);
 }
@@ -2639,7 +2643,7 @@ body.view-dd .status-dock { display: none; }
   transition: border-color .16s, background .16s, transform .16s;
 }
 
-.status-fab:hover { border-color: rgba(var(--ink), .3); background: #1d1d22; }
+.status-fab:hover { border-color: rgba(var(--ink), .3); background: var(--panel-2); }
 .status-fab:active { transform: scale(.97); }
 .status-fab[aria-expanded="true"] { border-color: var(--red); color: var(--text); }
 
@@ -2659,7 +2663,11 @@ body.view-dd .status-dock { display: none; }
 
 .status-fab { position: relative; }
 
-.status-fab.living { border-color: var(--red); color: var(--text); background: rgba(48, 16, 20, .94); }
+/* 直播中：底色是深红，字必须用 --on-dark。
+   ⚠️ issue #3：原来写的是 color:var(--text) —— 浅色主题下 --text 是近黑色，
+   深红底上的黑字几乎不可见（用户截图正是这个状态）；也不能用 --on-red，
+   它跟着主播 accent 走，浅色 accent 下同样是近黑。 */
+.status-fab.living { border-color: var(--red); color: var(--on-dark); background: rgba(48, 16, 20, .94); }
 
 .status-panel {
   pointer-events: auto;
