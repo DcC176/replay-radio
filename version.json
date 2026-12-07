@@ -1,10 +1,10 @@
 {
-  "version": "1.9.49",
-  "name": "ReplayRadio-v1.9.49.exe",
-  "size": 56502165,
-  "sha256": "42dd55fe82a3daccb46132677bd20b0897628a16068d9b4ae825454fe108acc4",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.49/ReplayRadio-v1.9.49.exe",
-  "published": "2026-12-04T04:49:00Z",
-  "notes": "DD 板块因不可抗力下线，入口会落到录播；监控室刷新开播状态改为合并请求并加冷却，减少被限流",
+  "version": "1.9.50",
+  "name": "ReplayRadio-v1.9.50.exe",
+  "size": 56505262,
+  "sha256": "9efcb1dd7f4d90b8d9955f996e0e0cf24f40063223735e4479320bc17aa30ec5",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.50/ReplayRadio-v1.9.50.exe",
+  "published": "2026-12-07T16:46:43Z",
+  "notes": "以前一直黑屏的那类房间现在能播了；主播来源可以真正切回自动；浅色模式下主播状态能看清；开播状态更新更及时",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
