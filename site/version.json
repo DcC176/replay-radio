@@ -1,10 +1,10 @@
 {
-  "version": "1.9.50",
-  "name": "ReplayRadio-v1.9.50.exe",
-  "size": 56505262,
-  "sha256": "9efcb1dd7f4d90b8d9955f996e0e0cf24f40063223735e4479320bc17aa30ec5",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.50/ReplayRadio-v1.9.50.exe",
-  "published": "2026-12-07T16:46:43Z",
-  "notes": "以前一直黑屏的那类房间现在能播了；主播来源可以真正切回自动；浅色模式下主播状态能看清；开播状态更新更及时",
+  "version": "1.9.51",
+  "name": "ReplayRadio-v1.9.51.exe",
+  "size": 56511533,
+  "sha256": "ea390bf31173feafd7fbce1b6d58228f02bbc47c0a8530ab8e4e8de30ee8980e",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.51/ReplayRadio-v1.9.51.exe",
+  "published": "2026-12-08T13:49:08Z",
+  "notes": "新增线路修复，一直缓冲的录播/直播会自动换到能用的线路；扫码二维码不再因别处限流而取不到；被限流时也能添加关注的主播",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
