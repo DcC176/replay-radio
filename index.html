@@ -1399,6 +1399,13 @@ window.__BOOT_T0 = Date.now();
           <button class="btn small ghost" id="btn-skip" type="button">跳过空白：关</button>
         </label>
         <p class="live-note">排期里遇到主播没有直播的空白段时自动跳过，不显示「暂无回放」。</p>
+        <label class="rc-opt rc-opt-tight" style="margin-top:14px">
+          <span class="rc-opt-t">线路修复
+            <em>把 B 站下发的坏 CDN 节点换成可用镜像（录播/直播一直「缓冲中」时打开）</em></span>
+          <input type="checkbox" id="set-cdnfix">
+          <i class="rc-sw" aria-hidden="true"></i>
+        </label>
+        <p class="live-note">关掉它不会影响其它功能；<b>改动需刷新页面才生效</b>（补丁在页面加载时挂载）。</p>
       </div>
 
       <div class="live-card" style="margin-top:18px">

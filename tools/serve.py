@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.50"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.51"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2007,12 +2007,19 @@ def api_feedback_reveal(obj):
 # 主站撞了 412，把没被限的直播域请求也一起拦掉 → 直播间显示"未开播"、画面全黑。
 _BAN = {"until": 0.0, "strikes": 0}        # api.bilibili.com（主站）
 _BAN_LIVE = {"until": 0.0, "strikes": 0}   # api.live.bilibili.com（直播）
+# 登录/扫码走 passport.bilibili.com：它是独立的风控域，实测主站 412 时它照样正常。
+# 以前 passport 被归到主站那个桶，于是「关注列表一撞 412，扫码登录的二维码也跟着取不到」。
+_BAN_PASSPORT = {"until": 0.0, "strikes": 0}
 
 
 def _ban_of(url):
-    """按 URL 归属选冷却桶。直播域单独计，互不牵连。"""
+    """按 URL 归属选冷却桶。直播域 / 登录域各自独立，互不牵连。"""
     h = (urllib.parse.urlparse(url).hostname or "")
-    return _BAN_LIVE if h.endswith("live.bilibili.com") else _BAN
+    if h.endswith("live.bilibili.com"):
+        return _BAN_LIVE
+    if h.startswith("passport.") or h.startswith("account."):
+        return _BAN_PASSPORT
+    return _BAN
 BAN_COOLDOWN = 120        # 第一次撞 412 的冷却（秒）
 # ⚠️ 但 B 站的实际封禁往往有**几十分钟**，固定 120 秒会造成一个死循环：
 #    到一个半小时点 → 试探一次又 412 → 再锁 120 秒 → 用户看到"倒计时结束但限流没结束"。
@@ -6685,6 +6692,11 @@ def _follow_live_fetch(force_uids=False):
        对比旧数据看起来就像「大家都下播了」，会被当成正常结果写进缓存。
        以前只在「所有批都失败」时才抛，单批失败会被静默吞掉。
     """
+    left = ban_left("https://api.live.bilibili.com/")
+    if left > 0:
+        # 冷却期里每一批都会立刻被拒 —— 与其打 30 次空枪、把「有几批失败」这种
+        # 误导性的错误抛给界面，不如直接说清楚，并让上层用上一次的结果兜住。
+        raise RuntimeError("B 站限流冷却中，约 %d 秒后再试" % int(left))
     uids = _following_uids()
     batches = [uids[i:i + FOLLOW_BATCH] for i in range(0, len(uids), FOLLOW_BATCH)]
     live = []
@@ -6893,6 +6905,20 @@ def api_stations_bulk(obj):
             mids.append(x)
     if not mids:
         return 400, {"error": "选中的条目不是有效 UID"}
+    # 前端把关注列表里的资料（昵称/头像/房间号）一起带上来 —— 那些数据本来就来自
+    # 同一个关注列表，再问一次 B 站没有意义；被限流时反而是唯一能用的来源。
+    supplied = {}
+    for p0 in (obj.get("people") or []):
+        if not isinstance(p0, dict):
+            continue
+        pm = str(p0.get("mid") or "").strip()
+        if not pm.isdigit():
+            continue
+        room = str(p0.get("room") or "").strip()
+        if room.isdigit() and room != "0":
+            supplied[pm] = {"room": room,
+                            "uname": str(p0.get("uname") or "")[:128],
+                            "face": str(p0.get("face") or "")[:512]}
     if len(mids) > 40:
         return 400, {"error": "一次最多添加 40 位"}
     doc = _stations_doc_read()
@@ -6901,32 +6927,40 @@ def api_stations_bulk(obj):
     todo = [m for m in mids if m not in exist]
     skipped = [m for m in mids if m in exist]
     data = {}
-    for i in range(0, len(todo), FOLLOW_BATCH):
-        batch = todo[i:i + FOLLOW_BATCH]
+    # 只查「前端没给房间号」的那几位；全都有就不打接口（412 冷却期也能加）
+    ask = [m for m in todo if m not in supplied]
+    for i in range(0, len(ask), FOLLOW_BATCH):
+        batch = ask[i:i + FOLLOW_BATCH]
         q = "&".join("uids[]=%s" % u for u in batch)
         try:
             d = _follow_json("https://api.live.bilibili.com/room/v1/Room/"
                              "get_status_info_by_uids?%s" % q,
                              "https://live.bilibili.com/")
+            if d.get("code") != 0:
+                raise RuntimeError("code=%s" % d.get("code"))
+            data.update(d.get("data") or {})
         except Exception as e:
-            return 502, {"error": "取主播资料失败：%s" % str(e)[:80]}
-        if d.get("code") != 0:
-            return 502, {"error": "取主播资料 code=%s" % d.get("code")}
-        data.update(d.get("data") or {})
+            # 以前这里直接 502，把整批都拒掉 —— 于是「被限流时一个都加不进来」。
+            # 现在只影响没有资料来源的那几位，剩下的照常添加。
+            print("[stations] 批量添加取资料失败：%s" % str(e)[:80])
+            break
     added, failed = [], []
     for mid in todo:
         info = data.get(mid) or {}
-        room = str(info.get("room_id") or "")
+        given = supplied.get(mid) or {}
+        room = str(info.get("room_id") or given.get("room") or "")
         if not room or room == "0":
-            failed.append({"mid": mid, "error": "这个账号没有直播间"})
+            # 查询失败（多为 412）与「确实没有直播间」要分开说，否则用户以为对方没开播
+            failed.append({"mid": mid, "error": "取不到直播间资料（可能被限流），稍后再试"
+                           if mid not in data else "这个账号没有直播间"})
             continue
         if len(items) >= MAX_STATIONS:
             failed.append({"mid": mid, "error": "最多 %d 位主播" % MAX_STATIONS})
             continue
-        name = str(info.get("uname") or ("主播 " + mid))[:128]
+        name = str(info.get("uname") or given.get("uname") or ("主播 " + mid))[:128]
         items.append({"id": mid, "mid": mid, "main": not items,
                       "name": name, "short": name, "room": room,
-                      "face": str(info.get("face") or "")[:512]})
+                      "face": str(info.get("face") or given.get("face") or "")[:512]})
         added.append({"mid": mid, "name": name})
     if added:
         doc["stations"] = items

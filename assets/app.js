@@ -664,6 +664,40 @@
     }).catch(function () { /* 过渡被打断就保持已切换的状态，不影响结果 */ });
   }
 
+  /* ---------------------------------------------------------- 线路修复（CDN 兜底）
+     补丁本体 = `assets/cdnfix.js`（用户给的修复包原样收进来，一行未改）。它解决两件事：
+       · 录播：B 站下发的地址落在 cn-jsnj-fx-*.bilivideo.com —— 该组节点 TLS 握手不响应，
+         播放器一直「缓冲中」。补丁把 MPD 里的上游地址换成 upos-sz-mirror*。
+       · 直播：服务端只会用 B 站给的第一路（正好是坏节点），补丁在页面侧自己要素材地址、
+         挑一条可用的，走 /api/stream?u= 转发。
+     ⚠️ 它是**页面级猴子补丁**（改写 fetch/XHR 与 mpegts.createPlayer），挂上就卸不掉，
+        所以开关只能"下次加载页面时生效"；关掉即完全不加载，不影响任何其它功能。
+     默认**开**：用户反馈的就是「不加这个补丁就一直缓冲中」。 */
+  function cdnFixOn() {
+    return store.get('xl_cdnfix', true) !== false;
+  }
+
+  function applyCdnFix() {
+    if (!cdnFixOn() || document.getElementById('cdnfix-js')) return;
+    var sc = document.createElement('script');
+    sc.id = 'cdnfix-js';
+    sc.src = 'assets/cdnfix.js';
+    document.head.appendChild(sc);
+  }
+
+  function bindCdnFix() {
+    var cb = document.getElementById('set-cdnfix');
+    if (!cb || cb.getAttribute('data-bound') === '1') return;
+    cb.setAttribute('data-bound', '1');
+    cb.checked = cdnFixOn();
+    cb.addEventListener('change', function () {
+      store.set('xl_cdnfix', !!cb.checked);
+      if (typeof pvToast === 'function') {
+        pvToast(cb.checked ? '已开启线路修复 · 刷新页面后生效' : '已关闭线路修复 · 刷新页面后生效');
+      }
+    });
+  }
+
   function syncThemeUI() {
     var box = document.getElementById('theme-light');
     if (box) box.checked = isLightTheme();
@@ -1760,6 +1794,10 @@
       try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 隐私模式等，忽略 */ }
     }
   };
+
+  /* 线路修复补丁在这里就挂上：首屏选主播页/登录页也可能要播放，等 bind() 太晚。
+     脚本是 async=false 的本地资源，加载顺序仍在 app.js 之后、用户点播之前。 */
+  applyCdnFix();
 
   /* 音量存档：键随板块走（与播放进度同一口径，`progressSid` 优先于 ST）。 */
   function volKeyNow() {
@@ -3145,6 +3183,21 @@
   var QUICK_MAX = 12;                     // 一行放得下的上限，再多会挤成一片
   var QUICK_DEFAULT = ['丨吧宝宝'];        // 首次进入时给一条示例
   var quickEdit = false;                  // 编辑模式：点标签即删除
+
+  /* 带超时的 GET：扫码二维码这类「等服务端现取」的接口，卡住时 UI 会永远停在
+     「正在获取二维码…」—— 用户看到的就是「二维码加载不出来」。超时必须给出去。 */
+  function getJSONTimeout(url, ms) {
+    var ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, ms || 12000);
+    return fetch(url, ctl ? { signal: ctl.signal } : undefined)
+      .then(function (r) { return r.json(); })
+      .then(function (d) { clearTimeout(timer); return d; })
+      .catch(function (e) {
+        clearTimeout(timer);
+        if (e && e.name === 'AbortError') throw new Error('请求超时（本机服务无响应）');
+        throw e;
+      });
+  }
 
   function postJSON(url, obj) {
     return fetch(url, {
@@ -4602,6 +4655,7 @@
 
   function renderSettings() {
     bindSettings();
+    bindCdnFix();               // 线路修复开关（幂等）
     syncDefaultViewUI();        // 幂等：已经填过就直接返回（见 syncDefaultViewUI 里的守卫）
     syncLampModeUI();
     syncFeedbackUI();
@@ -6266,8 +6320,8 @@
     el.loginStatus.textContent = '正在获取二维码…';
     el.btnLogout.hidden = true;
 
-    fetch('/api/login/qrcode').then(function (r) { return r.json(); }).then(function (d) {
-      if (d.error) { el.loginStatus.textContent = '获取二维码失败：' + d.error; return; }
+    getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
+      if (d.error) { el.loginStatus.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
       el.loginQr.innerHTML = '';
       try {
         new QRCode(el.loginQr, {
@@ -8846,8 +8900,8 @@
         setTimeout(openBulk, 300);
         return;
       }
-      fetch('/api/login/qrcode').then(function (r) { return r.json(); }).then(function (d) {
-        if (d.error) { status.textContent = '获取二维码失败：' + d.error; return; }
+      getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
+        if (d.error) { status.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
         try {
           new QRCode(qr, {text: d.url, width: 152, height: 152,
             colorDark: '#000000', colorLight: '#ffffff',
@@ -9220,7 +9274,14 @@
         bulk.busy = true;
         bulkSync();
         if (bulkStat) bulkStat.textContent = '正在添加 ' + mids.length + ' 位…';
-        postJSON('/api/stations/bulk', { mids: mids }).then(function (d) {
+        /* 连资料一起发：关注列表里已经有昵称/头像/房间号，服务端不必再问 B 站。
+           被限流（412）时这一手是「还能不能把直播间加进来」的关键。 */
+        var people = bulk.list.filter(function (p0) {
+          return bulk.sel[p0.mid];
+        }).map(function (p0) {
+          return { mid: p0.mid, uname: p0.uname || '', face: p0.face || '', room: p0.room || '' };
+        });
+        postJSON('/api/stations/bulk', { mids: mids, people: people }).then(function (d) {
           bulk.busy = false;
           if (d.error) {
             if (bulkStat) bulkStat.textContent = d.error;
