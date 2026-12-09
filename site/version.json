@@ -1,10 +1,10 @@
 {
-  "version": "1.9.51",
-  "name": "ReplayRadio-v1.9.51.exe",
-  "size": 56511533,
-  "sha256": "ea390bf31173feafd7fbce1b6d58228f02bbc47c0a8530ab8e4e8de30ee8980e",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.51/ReplayRadio-v1.9.51.exe",
-  "published": "2026-12-08T13:49:08Z",
-  "notes": "新增线路修复，一直缓冲的录播/直播会自动换到能用的线路；扫码二维码不再因别处限流而取不到；被限流时也能添加关注的主播",
+  "version": "1.9.54",
+  "name": "ReplayRadio-v1.9.54.exe",
+  "size": 56522045,
+  "sha256": "f9d6b4f306f18d2ce6ff9e90bb0812c43ee12efe221b4199a00eb4862422ce81",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.54/ReplayRadio-v1.9.54.exe",
+  "published": "2026-12-09T14:38:39Z",
+  "notes": "网页在后台待久也不会退出；直播连接与画面恢复；被限流时界面不再变黑、等待时间不再越拖越长",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
