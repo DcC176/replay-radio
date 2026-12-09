@@ -7307,3 +7307,11 @@ body.view-dd .views { grid-column: 1 / -1; }
 body.view-board .wrap { grid-template-columns: minmax(0, 1fr); gap: 0; }
 body.view-board .col-right { display: none; }
 body.view-board .views { max-width: none; }
+
+/* 自动歌切：高强度识别开关（v1.9.52） */
+.sc-opt {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 8px 0 2px; font-size: var(--fs-sub); color: var(--text-2); cursor: pointer;
+}
+.sc-opt input { accent-color: var(--red); }
+.sc-opt em { font-style: normal; font-size: var(--fs-fine); color: var(--muted); }

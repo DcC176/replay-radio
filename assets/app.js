@@ -4937,6 +4937,11 @@
   function pageSetup() {
     pageAlive();
     setInterval(pageAlive, 20000);
+    /* 后台标签页被浏览器冻结时，上面的 20 秒定时器会**整个停掉** —— 服务端等不到心跳
+       就会按「页面已关」退出，回来一刷新就是「端口不可达」。所以回到前台先立刻报到一次。 */
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) pageAlive();
+    });
     window.addEventListener('pagehide', function (ev) {
       if (ev.persisted) return;                 // 进 bfcache：不是关闭，回来还要用
       try {
@@ -6004,13 +6009,21 @@
       })
       .catch(function () {
         state.offline = true;
-        el.banner.innerHTML = '<div>'
-          + '<b>本机服务没有连上，所以无法播放。</b><br><br>'
-          + '请不要直接双击 <code>index.html</code>，也不要在静态预览里看。<br>'
-          + '正确做法：双击项目里的 <code>启动.bat</code>，<br>'
-          + '然后访问 <code>http://127.0.0.1:8765/</code>。<br><br>'
-          + '（播放需要本机服务代取 B 站的流：浏览器无法直接播放它。）'
-          + '</div>';
+        var servedByApp = /^https?:$/.test(location.protocol);
+        el.banner.innerHTML = servedByApp
+          ? '<div>'
+            + '<b>本机服务已经停止，所以无法播放。</b><br><br>'
+            + '软件在「网页长时间没有心跳」时会自动退出（后台标签页被系统冻结时也会）。<br>'
+            + '重新打开 <code>噼里啪啦</code>（或右键托盘图标 → 打开控制台）即可恢复，<br>'
+            + '然后再刷新本页 —— 直接刷新是连不上已经退出的服务的。'
+            + '</div>'
+          : '<div>'
+            + '<b>本机服务没有连上，所以无法播放。</b><br><br>'
+            + '请不要直接双击 <code>index.html</code>，也不要在静态预览里看。<br>'
+            + '正确做法：双击项目里的 <code>启动.bat</code>，<br>'
+            + '然后访问 <code>http://127.0.0.1:8765/</code>。<br><br>'
+            + '（播放需要本机服务代取 B 站的流：浏览器无法直接播放它。）'
+            + '</div>';
         el.banner.hidden = false;
         el.npTitle.textContent = '未连接本机服务';
         el.npMeta.textContent = '播放需要 tools/serve.py 提供代理';
@@ -6472,6 +6485,13 @@
       .catch(function () { scState.timer = setTimeout(scPoll, 2500); });
   }
 
+  /* 高强度识别：抽帧间隔 5 秒 → 2.5 秒（帧数翻倍，耗时约 2 倍）。
+     歌与歌挨得很近、或只切到一半的场次用它；开关状态记在本机。 */
+  function scDeep() {
+    var cb = document.getElementById('songcut-deep');
+    return !!(cb && cb.checked);
+  }
+
   function scStart() {
     var seg = currentSeg();
     if (!seg) { pvToast('还没有正在播放的场次'); return; }
@@ -6497,7 +6517,8 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bvid: seg.bvid, cid: seg.cid, station: ST || '',
-                             dur: dur })
+                             dur: dur,
+                             deep: scDeep() ? 1 : 0 })
     }).then(function (r) {
       return r.json().then(function (d) { return { ok: r.ok, d: d }; });
     }).then(function (x) {
@@ -8297,6 +8318,15 @@
     if (el.btnOpenSongcut) el.btnOpenSongcut.addEventListener('click', openSongcut);
     bindRecorder();
     if (el.scRun) el.scRun.addEventListener('click', scStart);
+    /* 自动歌切：高强度识别的勾选状态记在本机（默认关） */
+    var scDeepCb = document.getElementById('songcut-deep');
+    if (scDeepCb && scDeepCb.getAttribute('data-bound') !== '1') {
+      scDeepCb.setAttribute('data-bound', '1');
+      scDeepCb.checked = store.get('xl_sc_deep', false) === true;
+      scDeepCb.addEventListener('change', function () {
+        store.set('xl_sc_deep', !!scDeepCb.checked);
+      });
+    }
     if (el.scApply) el.scApply.addEventListener('click', scApply);
     if (el.scClose) el.scClose.addEventListener('click', closeSongcut);
     if (el.scList) {

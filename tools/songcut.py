@@ -94,13 +94,17 @@ def grab_frames(ff, url, workdir, step, region="songline", timeout=1800,
     old = sorted(f for f in os.listdir(workdir) if f.startswith("f_") and f.endswith(".png"))
     if old and os.path.exists(mark) and open(mark, encoding="utf-8").read().strip() == tag:
         if not expect or abs(len(old) - expect) <= max(3, int(expect * 0.02)):
-            return old                  # 区域、步长、帧数都对得上：直接复用
+            return old, ""              # 区域、步长、帧数都对得上：直接复用
     for f in old:
         os.remove(os.path.join(workdir, f))
     crop = REGIONS.get(region) or REGIONS["songline"]
     hdr = "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA
     # -progress pipe:1 会按秒吐出 out_time_ms —— 用它换算「已处理 / 总时长」，
     # 否则长场（3~4 小时）抽帧要好几分钟，界面上只能看到固定不变的 10%。
+    # stderr 写文件而不是 DEVNULL：抽帧为空时，真正的原因（403 / 直播中 / 连不上）
+    # 只在这里面，丢掉就只能给用户一句"可能是直播中/无权限/网络失败"。
+    errpath = os.path.join(workdir, "_ff.err")
+    errf = open(errpath, "wb")
     proc = subprocess.Popen(
         [ff, "-hide_banner", "-loglevel", "error", "-headers", hdr,
          "-probesize", "5000000", "-analyzeduration", "5000000",
@@ -108,7 +112,7 @@ def grab_frames(ff, url, workdir, step, region="songline", timeout=1800,
          "-vf", "%s,fps=1/%g,scale=320:-1,format=gray" % (crop, step),
          "-progress", "pipe:1", "-nostats",
          "-y", os.path.join(workdir, "f_%06d.png")],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdout=subprocess.PIPE, stderr=errf)
     try:
         for raw in proc.stdout:
             if not (dur > 0 and on_progress):
@@ -126,9 +130,20 @@ def grab_frames(ff, url, workdir, step, region="songline", timeout=1800,
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
+        try:
+            errf.close()
+        except Exception:
+            pass
     with open(mark, "w", encoding="utf-8") as fh:
         fh.write(tag)
-    return sorted(f for f in os.listdir(workdir) if f.startswith("f_") and f.endswith(".png"))
+    files = sorted(f for f in os.listdir(workdir) if f.startswith("f_") and f.endswith(".png"))
+    tail = ""
+    try:
+        with open(errpath, encoding="utf-8", errors="replace") as fh:
+            tail = fh.read()[-800:].strip()
+    except Exception:
+        pass
+    return files, tail
 
 
 def load_frames(workdir, files):
@@ -345,6 +360,23 @@ def segment_songs(frames, diffs, step, min_len=60, max_len=900):
     return songs, thr, scores, (song_cls is not None, round(hv_sd, 1)), cls_stats
 
 
+def _why_empty(tail):
+    """抽帧为空时，按 ffmpeg 的报错说人话（原来是“可能是直播中/无权限/网络失败”）。"""
+    t = (tail or "").lower()
+    if "403" in t or "forbidden" in t:
+        return ("这期视频没有取流权限（B 站返回 403）：可能需要登录 / 大会员，"
+                "或该视频已限制播放。登录后再试通常就能抽帧")
+    if "404" in t or "not found" in t:
+        return "B 站找不到这个视频（404）：可能已被删除、设为私密或地区限制"
+    if "is live" in t or "live stream" in t:
+        return "这是一场正在直播的内容，没有可抽帧的回放。等直播结束、生成回放后再识别"
+    if "timed out" in t or "connection" in t or "10054" in t or "reset" in t:
+        return "拉流失败（网络断开或 CDN 连不上）：换网络 / 打开「线路修复」后再试"
+    if not tail:
+        return "抽帧没有产出任何帧（ffmpeg 没有任何输出）：请确认 ffmpeg 可用、这期不是直播"
+    return "抽帧失败：" + tail.splitlines()[-1][:160]
+
+
 def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None):
     """完整流水线。progress(phase, ratio) 可选回调，供接口报进度。"""
     t_start = time.time()
@@ -364,11 +396,11 @@ def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None):
     dur = float(dur or 0) or info_dur
     workdir = os.path.join(ROOT, "tools", ".songcut", str(cid))
     say("抽帧（顺序解码，分钟级）", 0.10)
-    files = grab_frames(ff, url, workdir, step, region, dur=dur,
-                        on_progress=lambda p: say("抽帧 %d%%" % int(p * 100),
-                                                  0.10 + 0.45 * p))
+    files, ferr = grab_frames(ff, url, workdir, step, region, dur=dur,
+                              on_progress=lambda p: say("抽帧 %d%%" % int(p * 100),
+                                                        0.10 + 0.45 * p))
     if not files:
-        raise RuntimeError("抽帧结果为空（可能是直播中/无权限/网络失败）")
+        raise RuntimeError(_why_empty(ferr))
     say("读取帧", 0.55)
     frames = load_frames(workdir, files)
     say("计算差分", 0.65)

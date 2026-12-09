@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.51"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.52"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2866,11 +2866,14 @@ def api_songcut_start(obj):
         return 400, {"error": "缺少有效的 bvid / cid"}
     if seg_ffmpeg() == "":
         return 400, {"error": "本机没找到 ffmpeg，无法抽帧"}
+    # 高强度模式：抽帧间隔 5 秒 → 2.5 秒（帧数翻倍）。歌挨得近的场次误切会明显减少，
+    # 代价是耗时约 2 倍 —— 所以做成用户显式勾选，不默认开。
+    deep = str(obj.get("deep") or "").lower() in ("1", "true", "yes")
     try:
-        step = float(obj.get("step") or SONG_STEP_DEFAULT)
+        step = float(obj.get("step") or (2.5 if deep else SONG_STEP_DEFAULT))
     except (TypeError, ValueError):
-        step = SONG_STEP_DEFAULT
-    step = max(3.0, min(15.0, step))
+        step = 2.5 if deep else SONG_STEP_DEFAULT
+    step = max(2.0 if deep else 3.0, min(15.0, step))
     region = str(obj.get("region") or "songline")
     if region not in ("songline", "center", "right-top"):
         region = "songline"
@@ -5962,7 +5965,7 @@ FOLLOW_PAGE_RETRY = 2            # 单页失败重试次数（0.6s / 1.2s 退避
 # 但请求数从 32 降到 11（1588 个关注）。⚠️ 别只看「返回条数 < 请求条数」就
 # 以为被截断：没有直播间的账号本来就不返回（50 个里实测回 45 个）。
 FOLLOW_BATCH = 150
-FOLLOW_WORKERS = 6               # 并发度：翻页与开播状态共用
+FOLLOW_WORKERS = 3               # 并发度：翻页与开播状态共用（6 → 3，412 的主要来源之一）
 FOLLOW_LIVE_TTL = 120            # 在播列表：两分钟内算新鲜
 FOLLOW_UIDS_TTL = 1800           # 关注关系变化很慢，uid 名单缓存半小时
 # 落盘缓存：进程重启后第一次进监控室也不必干等（实测冷启动约 1.2 秒）。
@@ -5995,9 +5998,29 @@ def _follow_json(url, referer):
     s = sessdata()
     if s:
         hdrs["Cookie"] = "SESSDATA=%s" % s
-    with cached_get(url, hdrs, timeout=25) as r:
-        status = getattr(r, "status", 200)
-        body = r.read()
+    # ⚠️ 这条链路原来是「自己拼请求、绕开 bili_get」的：既没有令牌桶（一次刷 30 条关注
+    #    就是 30 个并发出去），撞了 412 也不记账 —— 于是 B 站那边看我们一直在持续请求，
+    #    越撞恢复越慢。现在与其它接口共用同一个令牌桶与冷却记账。
+    ban = _ban_of(url)
+    left = time.time() - float(ban.get("until") or 0)
+    if left < 0:
+        raise RuntimeError("B 站风控冷却中，约 %d 秒后再试" % max(1, int(-left)))
+    _meta_throttle()
+    try:
+        with cached_get(url, hdrs, timeout=25) as r:
+            status = getattr(r, "status", 200)
+            body = r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 412:
+            fresh = time.time() >= float(ban.get("until") or 0)
+            ban["strikes"] = (ban.get("strikes") or 0) + 1
+            wait = min(BAN_COOLDOWN * (2 ** (ban["strikes"] - 1)), BAN_MAX)
+            ban["until"] = time.time() + wait
+            if fresh:
+                print("[follow] 撞上 B 站限流（412），第 %d 次，冷却 %d 秒"
+                      % (ban["strikes"], wait))
+        raise RuntimeError("HTTP %d" % e.code)
+    ban["strikes"] = 0                      # 成功一次就归零
     if status >= 400:
         # 412 是 B 站风控：抛错让上层「留旧数据」，不要把它当成「一个在播都没有」
         raise RuntimeError("HTTP %d" % status)
@@ -9481,6 +9504,7 @@ def _chat_worker(sid, room=None):
                 sock = _ws_handshake(host, port, "/sub", {
                     "Origin": "https://live.bilibili.com", "User-Agent": UA, "Cookie": ck})
                 st["worker"]["logged_err"] = ""      # 连上了：下次失败照常记日志
+                st["worker"].pop("last_note", None)  # 恢复后允许下次再提示一次「中断」
                 fails = 0                            # 连上就清零，退避不会一直累加
                 _ws_send(sock, _bili_pack(json.dumps({
                     "uid": self_uid(), "roomid": int(cur_room()), "proto_ver": 2,
@@ -9514,7 +9538,12 @@ def _chat_worker(sid, room=None):
                 if st["worker"]["error"] != st["worker"]["logged_err"]:
                     st["worker"]["logged_err"] = st["worker"]["error"]
                     print("[chat] %s 弹幕连接失败：%s" % (sid, st["worker"]["error"]))
-                _chat_broadcast(sid, {"type": "state", "text": "弹幕连接中断，正在重试…"})
+                # ⚠️ 只在「状态变化」时广播一次：以前每次失败都发一条，退避期里
+                #    界面就会堆出十几行一模一样的「弹幕连接中断，正在重试…」（用户截图）。
+                #    连上时把标记清掉，下次真断了还能再提示一次。
+                if st["worker"].get("last_note") != "down":
+                    st["worker"]["last_note"] = "down"
+                    _chat_broadcast(sid, {"type": "state", "text": "弹幕连接中断，正在重试…"})
             finally:
                 if sock:
                     try:
@@ -10877,7 +10906,10 @@ PAGES_SEEN = [False]             # 是否曾有页面连过（没有的话不许
 EXIT_TIMER = [None]
 SERVER_REF = [None]              # main() 里填，退出定时器要用
 PAGE_GRACE = 2.0                 # 收到 bye 后等这么久（刷新页面会在这个窗口内重新连上）
-PAGE_IDLE = 180.0                # 心跳兜底：这么久没动静就退出
+PAGE_IDLE = 1800.0               # 心跳兜底：30 分钟没动静才退出。
+# ⚠️ 原来是 180 秒 —— 后台标签页被 Chrome「冻结」后定时器整个停掉，
+#    页面还在、心跳却断了，于是服务自己退出，回来一刷新就是「端口不可达」。
+#    正常关页面走的是 pagehide 的 sendBeacon(/api/page/bye)，不受这里影响。
 # 还有分段没跑完时，关掉网页后最多再等这么久。
 # ⚠️ 原来是 1800（30 分钟）—— 而打开页面就会触发自动分段，等于「关掉网页后后台几乎总在撑」，
 #    用户看到的就是「退出网页了程序还没退」。用户明确要求「退出网页就直接关」，
