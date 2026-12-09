@@ -170,6 +170,9 @@
    * ===================================================================== */
   var LIVE_API = 'https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo';
   var LIVE_API_OLD = 'https://api.live.bilibili.com/room/v1/Room/playUrl';
+  /* 直播改写总开关：默认关闭（原因见 fixLiveUrl 里的注释）。
+     它的候选解析仍保留，方便出问题时按需临时打开对照。 */
+  var LIVE_REWRITE = false;
   var liveMem = { room: 0, at: 0 };
   var liveCache = {};          /* key -> {at, list} */
   var LIVE_CACHE_MS = 90000;
@@ -286,6 +289,15 @@
   /* 把直播地址（本地代理地址或 ws 地址）换成「真实可用 FLV 经 /api/stream 转发」 */
   function fixLiveUrl(url) {
     if (typeof url !== 'string') return url;
+    /* ⚠️ 2026-12-09 停用直播改写（v1.9.54）。
+       本函数原本想把 /api/live/stream 换成正向节点，但实现里直接返回了 B 站 CDN 的
+       明文直链（`fixed = pick.url`），于是浏览器自己去连 CDN —— B 站校验 Referer/
+       登录态，**必然 403**（实测 mpegts 报 NetworkError / HttpStatusCodeInvalid code:403）。
+       表现：直播间一直黑屏、监控室部分格子「连接中断」，而接口与本地取流全部 200。
+       本机 /api/live/stream 已经有 FLV 签名校验 + HLS 兜底 + 失败短缓存，
+       直连 CDN 不再有任何收益，所以这里一律放行原地址。
+       回放（MPD / MP4 的镜像节点改写）不受影响，仍按下面的逻辑工作。 */
+    if (!LIVE_REWRITE) return url;
     var room = 0, qn = 250, isWs = false, qs = '';
     if (url.indexOf('/api/live/stream?') === 0) {
       qs = url.slice('/api/live/stream?'.length);
