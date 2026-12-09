@@ -3321,6 +3321,19 @@
       // 直播间不再另放一个「清晰度」—— 同一个功能摆两处只会互相打架。
       if (qnList.length) setQualityList(qnList, d.current_qn);
       if (!d.living) {
+        /* 查不到状态（412 限流 / 接口抖动）**不等于**没开播：这时保留当前画面与弹幕，
+           只在信息条上说明。以前一律按「未开播」走 liveOffline()，会把正在播的流
+           销毁掉 —— 用户看到的就是「画面突然没了、只剩一句未开播」。 */
+        if (d.unknown) {
+          el.liveInfo.innerHTML = '<b>开播状态暂时不可用</b>'
+            + (d.error ? ' · ' + esc(d.error) : '');
+          if (livePlayer) return;          // 还在播：一个字都不动
+          el.banner.hidden = false;
+          el.banner.innerHTML = '<div>' + esc('开播状态暂时拿不到（B 站限流），'
+            + '稍后会自动恢复。') + '</div>';
+          chatStart();
+          return;
+        }
         el.liveInfo.innerHTML = '<b>未开播</b>';
         el.quality.innerHTML = '<option value="">未开播</option>';
         el.quality.disabled = true;
@@ -3343,8 +3356,11 @@
       el.banner.hidden = true;
       startLive(d.current_qn);
       chatStart();
-    }).catch(function () {
-      el.liveInfo.textContent = '直播状态获取失败（本机服务没起？）';
+    }).catch(function (e) {
+      /* 以前这里只有一句「本机服务没起？」—— 而真正的失败可能是渲染阶段抛错、
+         也可能是服务端回了非 JSON，用户与日志都看不出是哪一种。带上原因。 */
+      el.liveInfo.textContent = '直播状态获取失败：'
+        + ((e && e.message) || '本机服务没起？');
     });
   }
 
@@ -12074,6 +12090,13 @@
           }).join('');
           sel.value = String(cell._qn || d.current_qn || d.qualities[0].qn);
         }
+        /* 状态查不到 ≠ 没开播：这一格若已经在播，绝不能把遮罩拉上来挡住画面；
+           没画面的格子只把文案改成「暂时不可用」，下一次刷新会再试。 */
+        if (d && d.unknown) {
+          if (!cell._p) offline('开播状态暂时不可用（B 站限流）');
+          else if (stateEl && !cell._title) stateEl.textContent = '直播中';
+          return;
+        }
         if (!d || !d.living) {
           cell._manual = false;          // 手动重连碰到「没开播」：这不是重连成功
           offline(d && d.title ? ('未开播 · ' + d.title) : '未开播');
@@ -13480,6 +13503,7 @@
               if (/412|限流|banned/.test(d2.error)) limited = true;
               return;                            // 单路失败：保留原状态，别误报未开播
             }
+            if (d2.unknown) { errN++; return; }   // 同上：查不到不等于没播
             var st = cell.querySelector('[data-role="state"]');
             var ov = cell.querySelector('.ms-off');
             var sub = cell.querySelector('.ms-off-sub');
