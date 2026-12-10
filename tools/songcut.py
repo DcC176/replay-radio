@@ -535,26 +535,62 @@ def audio_check(songs, levels, step):
 
 
 _RAPID = {"obj": None, "tried": False}
-_RAPID_FAIL = [0.0]
+
+
+def _ocr_pack_dirs():
+    """高精度 OCR 包可能放的位置（按优先级）。
+
+    不塞进 EXE 的原因：onnxruntime + opencv + 模型合计 ~160MB，onefile 会让 EXE
+    涨到 300MB，而每次启动都要解到 %TEMP%\_MEI（本机删除被劫持到回收站，目录会堆着）。
+    改成「外部一个 ocr/ 目录」，用户解压一次即可启用，主程序保持 54MB。
+    """
+    out = []
+    try:
+        # frozen 时 sys.executable **就是** EXE 的全路径，直接取它的目录；
+        # 以前多套了一层 dirname，结果去找 `回放电台-通用版/ocr`，永远装不上。
+        here = os.path.dirname(os.path.abspath(
+            sys.executable if getattr(sys, "frozen", False) else __file__))
+        out.append(os.path.join(here, "ocr"))
+    except Exception:
+        pass
+    appdata = os.environ.get("LOCALAPPDATA")
+    if appdata:
+        out.append(os.path.join(appdata, "ReplayRadio", "ocr"))
+    return out
 
 
 def _rapid_reader():
-    """本地中文 OCR（RapidOCR / ONNX Runtime）。
+    """本地中文 OCR（RapidOCR / ONNX Runtime），**外部可选包**。
 
-    为什么换成它：Windows 自带 OCR 对**小字号中文艺术字**基本读不准 ——
-    同一场实测「入秋的第一场雨真让人矫情」被读成「x 楸的篤一扬雨真让人矫情」，
-    4 帧里还有 3 帧是空的。RapidOCR 对同样的帧 **8/8 一致且完整**。
-    代价是打包多约 100MB（onnxruntime + opencv + 模型），识别在进程内跑（不用起 PowerShell）。
-    模型缺失 / 导入失败时自动退回 Windows OCR，不影响可用性。
+    为什么值得单独发一个包：Windows 自带 OCR 对**小字号中文艺术字**基本读不准 ——
+    同一场实测 8 首只认出 1 首；RapidOCR 同一批帧 8/8 稳定且完整（6~7/8 正确）。
+    代价是 onnxruntime + opencv + 模型约 160MB，不适合塞进 onefile，所以做成可选包。
+    没装包时自动退回系统 OCR，功能不中断。
     """
     if _RAPID["tried"]:
         return _RAPID["obj"] or None
     _RAPID["tried"] = True
+    for d in _ocr_pack_dirs():
+        if not (d and os.path.isdir(d)):
+            continue
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        # ⚠️ 外部目录里的 .pyd 找不到同目录的 DLL：Python 3.8+ 不再把扩展模块目录
+        #    加进 DLL 搜索路径，`import cv2` 会报“找不到 opencv 的 dll”。
+        #    必须显式 add_dll_directory —— 这是外部 OCR 包能不能起来的关键一步。
+        for sub in ("cv2", os.path.join("onnxruntime", "capi"),
+                    os.path.join("rapidocr_onnxruntime")):
+            p = os.path.join(d, sub)
+            if os.path.isdir(p):
+                try:
+                    os.add_dll_directory(p)
+                except Exception:
+                    pass
     try:
         from rapidocr_onnxruntime import RapidOCR
         _RAPID["obj"] = RapidOCR()
     except Exception as e:
-        print("[songcut] RapidOCR 不可用，退回系统 OCR：%s" % e)
+        print("[songcut] RapidOCR 不可用（未装 OCR 增强包？），退回系统 OCR：%s" % e)
         _RAPID["obj"] = False
     return _RAPID["obj"] or None
 

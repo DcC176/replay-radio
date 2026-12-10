@@ -305,8 +305,20 @@ def build_exe():
         # 它们只被动态加载的 seg_refine 用到，静态分析看不到，得显式声明
         # （numpy 34MB + pillow 7MB，EXE 会从 9.6MB 涨到 40MB 上下）。
         "--hidden-import", "numpy",
+        # 外部 OCR 包里的 cv2.pyd 会 C 级 import `numpy.core.multiarray`：
+        # 打包版只有 numpy 主模块时它会报 “No module named 'numpy.core.multiarray'”，
+        # 于是整个 RapidOCR 退回系统 OCR。numpy 2.x 的真身在 `_core`，两条都带上。
+        "--hidden-import", "numpy.core.multiarray",
+        "--hidden-import", "numpy._core.multiarray",
+        "--hidden-import", "numpy.core._multiarray_umath",
+        "--hidden-import", "numpy._core._multiarray_umath",
         "--hidden-import", "PIL",
         "--hidden-import", "PIL.Image",
+        # RapidOCR 内部 `from PIL import ImageDraw, ImageFont`；只打 PIL.Image 时会
+        # 报 “cannot import name 'ImageDraw' from 'PIL'”，整条高精度链路起不来。
+        "--hidden-import", "PIL.ImageDraw",
+        "--hidden-import", "PIL.ImageFont",
+        "--hidden-import", "PIL.ImageOps",
         # ⚠️ 不把 RapidOCR / onnxruntime / cv2 打进包：实测 EXE 从 54MB 涨到 308MB，
         #    而 onefile 每次启动都要把这 308MB 解到 %TEMP%\_MEI（本机删除被劫持到回收站，
         #    目录会一直堆着）。songcut.py 里仍保留「有就用、没有就退回系统 OCR」的逻辑，
