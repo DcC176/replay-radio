@@ -1475,6 +1475,9 @@ body.view-multi .pv-ratewrap { display: none; }
 
 /* 控制条上的画质按钮：文字随档位变长（"1080P 高码率"），窄窗口要能省略 */
 .pv-qnbtn { max-width: 104px; }
+/* 自动歌切开关：开启时给一个持续可见的底 —— 控制条里的其它文字按钮都是
+   「点开面板」的一次性动作，只有它是常驻状态，必须一眼看出开/关。 */
+.pv-ic.pv-sw.on { background: rgba(255, 255, 255, .22); font-weight: 600; }
 .pv-qnbtn #qn-label {
   display: block;
   overflow: hidden;

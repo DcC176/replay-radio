@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.54"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.55"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2871,7 +2871,7 @@ def _song_write(sid, cid, songs):
     return os.path.basename(p), len(songs)
 
 
-def _songcut_worker(bvid, cid, step, region, dur):
+def _songcut_worker(bvid, cid, step, region, dur, deep=False):
     global SONG_JOB
     try:
         from songcut import run as songcut_run
@@ -2880,12 +2880,13 @@ def _songcut_worker(bvid, cid, step, region, dur):
                 SONG_JOB["phase"] = phase
                 SONG_JOB["progress"] = round(float(ratio), 3)
                 SONG_JOB["elapsed"] = round(time.time() - SONG_JOB["started"], 1)
-        r = songcut_run(bvid, cid, step, region, dur, progress)
+        r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep)
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="完成", progress=1.0,
                             songs=r.get("songs") or [], frames=r.get("frames") or 0,
                             peaks=r.get("peaks") or 0,
                             hasSongline=bool(r.get("hasSongline")),
+                            named=r.get("named") or 0,
                             elapsed=r.get("elapsed") or 0)
     except Exception as e:
         with SONG_LOCK:
@@ -2925,11 +2926,11 @@ def api_songcut_start(obj):
             return 409, {"error": "上一场还在识别（%s），请等它结束" % (SONG_JOB.get("phase") or "")}
         SONG_JOB = {"running": True, "cid": cid, "bvid": bvid, "station": sid,
                     "phase": "排队", "progress": 0.0, "songs": [], "frames": 0,
-                    "peaks": 0, "hasSongline": False, "error": "",
+                    "peaks": 0, "hasSongline": False, "named": 0, "error": "",
                     "started": time.time(), "elapsed": 0.0}
-    threading.Thread(target=_songcut_worker, args=(bvid, cid, step, region, dur),
+    threading.Thread(target=_songcut_worker, args=(bvid, cid, step, region, dur, deep),
                      daemon=True).start()
-    return 200, {"ok": True, "cid": cid, "step": step}
+    return 200, {"ok": True, "cid": cid, "step": step, "deep": deep}
 
 
 def api_songcut_status(query):

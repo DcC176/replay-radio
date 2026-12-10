@@ -22,6 +22,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -31,7 +32,7 @@ from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from auto_segments import find_ffmpeg, get_json  # noqa: E402
+from auto_segments import find_ffmpeg, get_json, NO_WINDOW  # noqa: E402
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -296,7 +297,7 @@ def otsu(values, bins=64):
     return float(centers[int(np.argmax(between))])
 
 
-def segment_songs(frames, diffs, step, min_len=60, max_len=900):
+def segment_songs(frames, diffs, step, min_len=60, max_len=900, sens=1.15):
     """先把「有歌名 / 无歌名」切成大区间，再在区间内按强差分切成多首。
 
     为什么不用「峰值进/出配对」：左上角那块**同时**会出现歌名和聊天通知，
@@ -342,8 +343,9 @@ def segment_songs(frames, diffs, step, min_len=60, max_len=900):
         seg = [diffs[i][1] for i in range(max(1, a), min(len(diffs), b + 1))]
         if not seg:
             continue
-        # 区间内的强差分阈值：用自身 P85，避免全场阈值被别的场次拉偏
-        pthr = max(12.0, float(np.percentile(seg, 85)) * 1.15)
+        # 区间内的强差分阈值：用自身 P85，避免全场阈值被别的场次拉偏。
+        # sens 越小切得越积极（高强度模式用 1.05，普通 1.15）。
+        pthr = max(12.0, float(np.percentile(seg, 85)) * sens)
         cuts = [a]
         for i in range(a + 1, b + 1):
             if i - 1 < len(diffs) and diffs[i - 1][1] >= pthr:
@@ -358,6 +360,135 @@ def segment_songs(frames, diffs, step, min_len=60, max_len=900):
                               "conf": 0.7 if d >= 90 else 0.55, "src": "frame"})
     songs.sort(key=lambda x: x["t0"])
     return songs, thr, scores, (song_cls is not None, round(hv_sd, 1)), cls_stats
+
+
+def clean_songname(text):
+    """把 OCR 的「歌 名 ： NIGHT DANCER」洗成「NIGHT DANCER」。
+
+    Windows OCR 对中文按字切分，会在字之间插空格；英文单词之间的空格要保留，
+    所以只删「两侧都是 CJK」的那一类空格。
+    「歌」被读成形近字（歇 / 哥）也要一起剥掉 —— 实测这种误读很常见。
+    """
+    s = str(text or "").replace("\u3000", " ")
+    s = re.sub(r"^\s*[歌歇哥]\s*名\s*[:：]?\s*", "", s)
+    # OCR 偶尔把「歌」整个吃掉，只剩「名 ：」
+    s = re.sub(r"^\s*名\s*[:：]\s*", "", s)
+    s = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = s.strip(" -_|·.,，。:：\"'“”‘’")
+    # 只剩符号（如「&」「|」「/」）的一律当没读到；单字歌名是合法的（OCR 常漏字），保留
+    if not re.sub(r"[\s\W_]", "", s):
+        return ""
+    return s[:60]
+
+
+def _ocr_ready(src, dst):
+    """OCR 前处理：灰度拉伸 → 放大 3 倍。
+
+    原图只有 320×36，字高约 12px —— 直接喂 OCR 时中文经常识别成形近字。
+    拉伸把背景压黑、字提亮（歌名区常是半透明底 + 细描边），放大给识别器更多笔画细节。
+    ⚠️ 不要再加二值化：实测细笔画会被削断，「雨爱」读成「祸黌」，整体反而更差。
+    """
+    im = Image.open(src).convert("L")
+    a = np.asarray(im, dtype=np.float32)
+    if a.size:
+        lo, hi = float(np.percentile(a, 5)), float(np.percentile(a, 95))
+        if hi - lo > 8:
+            a = np.clip((a - lo) * (255.0 / (hi - lo)), 0, 255)
+            im = Image.fromarray(a.astype(np.uint8))
+    im = im.resize((im.width * 3, im.height * 3), Image.LANCZOS)
+    im.save(dst)
+
+
+def ocr_names(frames_dir, files, songs, step, workdir):
+    """给每首歌读一个歌名。返回与 songs 等长的列表（读不出就是空串）。
+
+    为什么用 Windows 自带 OCR：不引入任何第三方模型/网络服务，打包只多一个
+    .ps1；识别在**一次** PowerShell 进程里批量完成（起进程约 0.4 秒，逐张调用会白等十几秒）。
+    OCR 不可用（没装中文语言包 / 脚本被拦）时整体返回空串，不抛错 —— 歌名本来就可空。
+    """
+    if not songs or not files:
+        return [""] * len(songs)
+    ps1 = os.path.join(getattr(sys, "_MEIPASS", ROOT), "tools", "ocr_songname.ps1")
+    if not os.path.exists(ps1):
+        return [""] * len(songs)
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                       "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.exists(exe):
+        return [""] * len(songs)
+
+    odir = os.path.join(workdir, "_ocr")
+    try:
+        os.makedirs(odir, exist_ok=True)
+    except OSError:
+        return [""] * len(songs)
+
+    picks, images = [], []
+    for k, s in enumerate(songs):
+        t0, t1 = float(s.get("t0") or 0), float(s.get("t1") or 0)
+        # 定妆帧：避开开头 8 秒（可能是上一首的尾巴）与结尾 8 秒（可能已切走）。
+        # 取 4 个位置而不是 2 个 —— 同一首歌的字幕基本不变，多帧投票能把
+        # 单帧的误读（形近字、被遮挡）压掉。短段（<30 秒）退化为 2 帧。
+        lo, hi = t0 + 8.0, max(t0 + 8.0, t1 - 8.0)
+        span = hi - lo
+        ts = [lo + span * f for f in (0.0, 0.33, 0.66, 1.0)] if span > 30 else \
+            ([lo, hi] if span > 0 else [lo])
+        for n, t in enumerate(ts):
+            idx = int(round(t / step)) - 1
+            if idx < 0 or idx >= len(files):
+                continue
+            dst = os.path.abspath(os.path.join(odir, "s%03d_%d.png" % (k, n)))
+            try:
+                _ocr_ready(os.path.abspath(os.path.join(frames_dir, files[idx])), dst)
+            except Exception:
+                continue
+            picks.append(k)
+            images.append(dst)
+    if not images:
+        return [""] * len(songs)
+
+    inp = os.path.join(odir, "_in.json")
+    outp = os.path.join(odir, "_out.json")
+    try:
+        # Windows OCR 的 GetFileFromPathAsync 只认绝对路径；这里统一转一次，
+        # 免得调用方（测试脚本 / 相对 workdir）传进来时整批读空。
+        with open(inp, "w", encoding="utf-8") as f:
+            json.dump({"images": [os.path.abspath(p) for p in images]}, f, ensure_ascii=False)
+        subprocess.run([exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1,
+                        "-InFile", inp, "-OutFile", outp],
+                       timeout=240, creationflags=NO_WINDOW,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL)
+        with open(outp, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return [""] * len(songs)
+
+    got = {}
+    for it in (d.get("items") or []):
+        try:
+            i = int(it.get("i"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < len(picks):
+            name = clean_songname(it.get("text"))
+            if name:
+                got.setdefault(picks[i], []).append(name)
+
+    out = []
+    for k in range(len(songs)):
+        vals = got.get(k) or []
+        if not vals:
+            out.append("")
+            continue
+        # 同一首歌的几帧大多读到同一串字 → 出现次数最多的就是它。
+        # 四帧全不同时说明画面本身难读：取**第一帧**（歌名刚出现、还没被弹幕/歌词盖住），
+        # 不按长度挑 —— 长度在这里不是「更准」的信号，实测挑最长的反而并进了下一行残字。
+        top = max(set(vals), key=lambda x: vals.count(x))
+        if vals.count(top) == 1:
+            top = vals[0]
+        out.append(top)
+    return out
 
 
 def _why_empty(tail):
@@ -377,8 +508,12 @@ def _why_empty(tail):
     return "抽帧失败：" + tail.splitlines()[-1][:160]
 
 
-def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None):
-    """完整流水线。progress(phase, ratio) 可选回调，供接口报进度。"""
+def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None, deep=False):
+    """完整流水线。progress(phase, ratio) 可选回调，供接口报进度。
+
+    deep（高强度识别）：抽帧更密、切点阈值更积极、最短时长下限降到 45 秒。
+    代价是帧数翻倍、OCR 也可能多读几段 —— 适合「歌与歌挨得很近」或漏切的场次。
+    """
     t_start = time.time()
 
     def say(phase, ratio):
@@ -408,13 +543,25 @@ def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None):
     peaks = find_peaks(diffs)
     say("判定歌名区间", 0.75)
     total_dur = dur or (len(frames) + 1) * step
-    songs, thr, _scores, (has_songline, hv_sd), cls_stats = segment_songs(frames, diffs, step)
+    songs, thr, _scores, (has_songline, hv_sd), cls_stats = segment_songs(
+        frames, diffs, step, min_len=45 if deep else 60,
+        sens=1.05 if deep else 1.15)
+    say("识别歌名（系统 OCR）", 0.86)
+    names = [""] * len(songs)
+    try:
+        names = ocr_names(workdir, files, songs, step, workdir)
+    except Exception:
+        names = [""] * len(songs)
+    for s, nm in zip(songs, names):
+        if nm:
+            s["name"] = nm
+            s["conf"] = round(min(1.0, float(s.get("conf") or 0.0) + 0.15), 2)
     say("完成", 1.0)
     return {
-        "bvid": bvid, "cid": cid, "step": step, "region": region,
+        "bvid": bvid, "cid": cid, "step": step, "region": region, "deep": bool(deep),
         "dur": round(total_dur, 1), "frames": len(frames), "peaks": len(peaks),
         "thr": round(thr, 2), "hasSongline": has_songline, "lineWidthSd": hv_sd,
-        "rowClasses": cls_stats[:6],
+        "rowClasses": cls_stats[:6], "named": sum(1 for s in songs if s.get("name")),
         "songs": songs,
         "elapsed": round(time.time() - t_start, 1),
     }

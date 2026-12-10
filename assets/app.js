@@ -1889,6 +1889,9 @@
     view: 'live',
     horizon: 86400,        // 排片视界（秒）；0 = 整个循环
     skip: store.get('xl_skip', false),      // 跳过空白片段
+    /* 自动歌切：开 = 只按 songs.js 的歌段铺排（聊天/空白跳过）；关 = 按分段规则。
+       只影响「排期取哪几秒」，不影响播放/暂停/拖动与播放顺序。 */
+    songcut: store.get('xl_songcut', false),
     marking: false,
     chapKey: '',                            // 当前片段标识，用于避免每秒重渲染
     clipMode: false,                        // 分段列表进入「多选保存」模式
@@ -2164,7 +2167,17 @@
     });
     arr.forEach(function (p) {
       p.parts.forEach(function (part) {
-        ((state.playOrder === 'sing' && !singEmpty) ? singUnits(part) : effectiveUnits(part)).forEach(function (u) {
+        /* 自动歌切（v1.9.55）：只对**真的有 songs.js 的那一场**生效 ——
+           没有识别结果的场次仍走原规则，否则整条时间轴会凭空少掉这些场。
+           「仅播放唱歌」是播放顺序层面的开关（只留唱歌场、按正序），与它各管一段。 */
+        var hasSongs = ((window.SONGS || {})[String(part.cid)] || []).length > 0;
+        /* 正在播的那一支必须豁免（与「跳过空白」同一套约束）：
+           否则一点开关，它就从「整段」被切成「只留歌」，画面当场被扯走。 */
+        var exempt = state.songcut && state.exemptCid
+          && String(part.cid) === String(state.exemptCid);
+        var useSongs = ((state.playOrder === 'sing' && !singEmpty)
+          || (state.songcut && hasSongs)) && !exempt;
+        (useSongs ? singUnits(part) : effectiveUnits(part)).forEach(function (u) {
           segments.push({
             bvid: p.bvid,
             page: part.page,
@@ -5456,6 +5469,22 @@
     el.btnSkip.title = n ? ('已标注 ' + n + ' 个分P') : '还没有任何标注，先在「标注」里标出片段';
   }
 
+  /* 自动歌切开关（播放器控制条）的显示。开/关必须一眼看出来：
+     控制条上其它文字按钮点下去都会开面板，只有它是常驻状态。 */
+  function syncSongcut() {
+    var b = el.btnSongcut;
+    if (!b) return;
+    var on = !!state.songcut;
+    var n = Object.keys(window.SONGS || {}).length;
+    b.textContent = '自动歌切：' + (on ? '开' : '关');
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+    b.title = on
+      ? '自动歌切已开：只播放已识别的歌曲段落，聊天与空白自动跳过'
+      : (n ? '自动歌切已关：按分段规则播放（已有 ' + n + ' 个分P 的歌单）'
+           : '自动歌切已关：还没有识别过歌曲段落，先在左侧「自动歌切」面板识别一场');
+  }
+
   /* ---------------------------------------------------------- 片段标注 */
 
   function currentSeg() {
@@ -6490,8 +6519,10 @@
         if (got.length) {
           scRender(got);
           if (el.scNote) {
-            el.scNote.textContent = '识别完成：' + got.length + ' 首（' + Math.round(d.elapsed || 0)
-              + ' 秒）。可改起止时间与歌名，再点「应用到本场」。';
+            var named = Math.round(d.named || 0);
+            el.scNote.textContent = '识别完成：' + got.length + ' 首'
+              + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
+              + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。可改起止时间与歌名，再点「应用到本场」。';
           }
         } else {
           scRender([]);
@@ -6558,7 +6589,16 @@
     }).then(function (x) {
       if (!x.ok) { pvToast('写入失败：' + ((x.d && x.d.error) || '未知')); return; }
       pvToast('已写入本场 ' + x.d.count + ' 首（stations/<主播>/songs.js）');
-      if (el.scNote) el.scNote.textContent = '已写入。播放器的「仅播放唱歌」下次加载会按这份歌单走。';
+      /* 页面里这份同步更新：这样「自动歌切」开关不用刷新就能对**下一支**生效；
+         当前这一支不动（正在听的位置不能被重排扯走）。 */
+      window.SONGS = window.SONGS || {};
+      window.SONGS[String(scState.cid)] = scState.songs.slice();
+      syncSongcut();
+      if (el.scNote) {
+        el.scNote.textContent = state.songcut
+          ? '已写入 ' + x.d.count + ' 首。自动歌切已开：切到下一支起按这份歌单走。'
+          : '已写入。播放器的「仅播放唱歌」下次加载会按这份歌单走（也可以打开播放器上的「自动歌切」）。';
+      }
       if (el.scApply) el.scApply.disabled = false;
     }).catch(function (e) { pvToast('写入失败：' + e); });
   }
@@ -8472,6 +8512,21 @@
       if (state.view === 'schedule') renderSchedule();
     });
 
+    /* 自动歌切开关：与「跳过空白」同一套「不打断当前支」的做法 ——
+       它只改排期从哪几秒取，正在播的这一支和它的进度必须原样保留。 */
+    el.btnSongcut.addEventListener('click', function () {
+      var cur = state.cycle.segments ? state.cycle.segments[state.segIndex] : null;
+      var keepCid = cur ? cur.cid : null;
+      var keepAt = cur ? cur.t0 + (cyclePos() - cur.start) : null;
+      state.songcut = !state.songcut;
+      store.set('xl_songcut', state.songcut);
+      state.exemptCid = keepCid;
+      rebuildCycle(true);
+      if (cur) aimCycleAt(keepCid, keepAt);
+      syncSongcut();
+      if (state.view === 'schedule') renderSchedule();
+    });
+
 
     el.btnMarkUndo.addEventListener('click', function () {
       if (state.pendingStart) {           // 只撤「记了起点还没记终点」的那一次
@@ -8844,6 +8899,7 @@
     syncPlayOptions();
     syncSound();
     syncSkip();
+    syncSongcut();
     runPendingPlay();          // 用户刚才可能在清单到位之前就点了播放
 
     var h = parseInt(state.horizon, 10);
@@ -10849,6 +10905,7 @@
       setMore: document.getElementById('set-more'),
       btnReloadPlayer: document.getElementById('btn-reload-player'),
       btnSkip: document.getElementById('btn-skip'),
+      btnSongcut: document.getElementById('btn-songcut-auto'),
       chaptersPanel: document.getElementById('chapters-panel'),
       chaptersSub: document.getElementById('chapters-sub'),
       chapList: document.getElementById('chap-list'),
