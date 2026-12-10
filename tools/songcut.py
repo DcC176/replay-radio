@@ -37,83 +37,333 @@ from auto_segments import find_ffmpeg, get_json, NO_WINDOW  # noqa: E402
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
-# 歌名区（按主播画风不同，默认取原 subtitle_diff 的中右区域）
-# 歌名区。**默认顶部横幅**：实测本库主播把「正在：XXX - 歌手」放在画面顶部，
-# 老的 0.28 宽只能读到「正在：我的伤是水做的 - (h」，歌名后半和歌手全被裁掉。
-# ⚠️ 底部是逐句歌词，变化比换歌频繁得多，拿它做切点会把每句歌词当成一首歌。
+# 歌名区**不再写死**（v1.9.57）：改成先探针找出「歌名条」再按它裁。
+#
+# 为什么必须自动找：不同主播把它放在完全不同地方 ——
+#   · 祈心iko：画面顶部左侧「歌名：双人船」，一条横向横幅
+#   · 羽咲chuzu：左下角半透明 Now Playing 卡片里的那一行
+# 写死成顶部横幅时，羽咲这场裁到的是**一直在滚的弹幕**，于是每一分钟都被判成
+# 「换歌」，120 首假结果就是这么来的。反过来写死成左下卡片，祈心这套又会全空。
+#
+# 探针的判据（见 probe_title_box）：同一处文字**几秒内不变**（滚动弹幕会变）、
+# 但**十几分钟后会变**（台标/日期/广告不会变），且不是纯数字时间（计时器会变）。
 REGIONS = {
-    "songline": "crop=iw*0.58:ih*0.058:0:0.006*ih",
+    "songline": "crop=iw*0.58:ih*0.058:0:0.006*ih",     # 老默认，探针失败时兜底
     "center": "crop=iw*0.52:ih*0.12:iw*0.46:ih*0.42",
     "right-top": "crop=iw*0.22:ih*0.20:iw*0.70:ih*0.05",
 }
-# 裁剪区域改过一次就要让旧帧失效：帧缓存只比对 region 名，不比对 crop 值，
-# 不改版本号的话会把「旧区域抽出来的帧」当成新区域的缓存直接复用。
-REGION_VER = 3
+# 探针/裁剪规则一改，旧帧就不能再用：帧缓存桶名里带版本号。
+REGION_VER = 4
+
+# 探针找不出歌名条时用的兜底框（和老的顶部横幅同一位置，归一化坐标）。
+FALLBACK_BOX = {"x0": 0.0, "y0": 0.006, "x1": 0.58, "y1": 0.064, "blanks": [],
+                "texts": [], "src": "fallback"}
+
+COOKIE = {"v": ""}          # 由 serve.py 注入登录态（720P 需要），空串照样能跑 360P
+
+
+def _hdr():
+    """ffmpeg 拉流用的请求头。带 Cookie 才能拿 720P（只有 UA/Referer 时给 360P）。"""
+    h = "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA
+    if COOKIE.get("v"):
+        h += "Cookie: %s\r\n" % COOKIE["v"].replace("\n", "; ")
+    return h
+
+
+def _api_json(url, referer):
+    """带登录态的取 JSON（auto_segments.get_json 不发送 Cookie，720P 会被降级）。"""
+    h = {"User-Agent": UA, "Referer": referer, "Accept-Encoding": "identity"}
+    if COOKIE.get("v"):
+        h["Cookie"] = COOKIE["v"].replace("\n", "; ")
+    import urllib.request
+    req = urllib.request.Request(url, headers=h)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
 
 
 def video_meta(bvid, cid, ttl=3600):
-    """取 360P 直链**和时长**（秒）。带 1 小时缓存，避免重复打 B 站接口。
+    """取直链**和时长**（秒）。优先 720P —— 识别精度主要就栽在分辨率上。
 
-    时长用来把 ffmpeg 的「已处理时长」换算成百分比。放这里而不是靠前端传：
-    前端拿的是「分P」的时长，结构一变就容易传 0，进度条就永远停在 10%。
+    360P 下歌名行只有 8~12px 高，OCR 读中文小字基本靠猜（「双人舞」读成「双人齬」）；
+    720P 字高翻倍，同一行稳定读到「歌名：双人船」。降级链：720P → 360P。
+    时长用来把 ffmpeg 的「已处理时长」换算成百分比。
     """
-    cache = os.path.join(ROOT, "tools", ".cache", "vmeta_%s_%s.json" % (bvid, cid))
-    if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < ttl:
-        try:
-            d = json.load(open(cache, encoding="utf-8"))
-            if d.get("url"):
-                return d["url"], float(d.get("dur") or 0)
-        except (OSError, ValueError):
-            pass
     last = None
-    for i in range(4):
-        try:
-            d = get_json("https://api.bilibili.com/x/player/playurl"
-                         "?bvid=%s&cid=%s&fnval=1&qn=32" % (bvid, cid),
-                         "https://www.bilibili.com/video/%s" % bvid)
-            if d.get("code") != 0:
-                raise RuntimeError("playurl code=%s" % d.get("code"))
-            data = d["data"]
-            u = data["durl"][0]["url"]
-            dur = float(data.get("timelength") or 0) / 1000.0
-            os.makedirs(os.path.dirname(cache), exist_ok=True)
-            with open(cache, "w", encoding="utf-8") as f:
-                json.dump({"url": u, "dur": dur}, f)
-            return u, dur
-        except Exception as e:              # 代理偶发 502 / 限流
-            last = e
-            time.sleep(2 + i * 3)
+    for qn in (64, 32):
+        cache = os.path.join(ROOT, "tools", ".cache",
+                             "vmeta_%s_%s_q%d.json" % (bvid, cid, qn))
+        if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < ttl:
+            try:
+                d = json.load(open(cache, encoding="utf-8"))
+                if d.get("url"):
+                    return d["url"], float(d.get("dur") or 0), qn
+            except (OSError, ValueError):
+                pass
+        for i in range(3):
+            try:
+                d = _api_json("https://api.bilibili.com/x/player/playurl"
+                              "?bvid=%s&cid=%s&fnval=1&qn=%d&fourk=1" % (bvid, cid, qn),
+                              "https://www.bilibili.com/video/%s" % bvid)
+                if d.get("code") != 0:
+                    raise RuntimeError("playurl code=%s" % d.get("code"))
+                data = d["data"]
+                got = int(data.get("quality") or 0)
+                if qn == 64 and got < 64:
+                    raise RuntimeError("只给到 quality=%s（没登录）" % got)
+                u = data["durl"][0]["url"]
+                dur = float(data.get("timelength") or 0) / 1000.0
+                os.makedirs(os.path.dirname(cache), exist_ok=True)
+                with open(cache, "w", encoding="utf-8") as f:
+                    json.dump({"url": u, "dur": dur}, f)
+                return u, dur, qn
+            except Exception as e:          # 代理偶发 502 / 限流 / 未登录
+                last = e
+                time.sleep(2 + i * 3)
     raise RuntimeError("取视频地址失败：%s" % last)
 
 
-def grab_frames(ff, url, workdir, step, region="songline", timeout=1800,
+_TIME_LIKE = re.compile(r"^[\d\s:：/()\.\-*·oO]+$")     # 22:09 / 00:01 / 10/10(Sat.)
+_NAMEISH = re.compile(r"歌名|正在|演唱|now\s*playing|playing", re.I)
+
+
+_OCR_BANDS = ((0.00, 0.26), (0.22, 0.82), (0.74, 1.00))
+
+
+def _norm_ocr(path):
+    """整帧 OCR → 归一化文字行。没有 RapidOCR 时返回 None（探针直接跳过）。
+
+    ⚠️ 不能只喂整帧：720P 整帧里左下那张 Now Playing 卡片的歌名只有 14px 高，
+    RapidOCR 的检测头**整行漏掉**（实测同一帧把弹幕全读出来了，就是不读卡片）。
+    把画面横切成上/中/下三条、每条放大 2 倍再识别，同一帧就能读到「姬！Version」。
+    三次识别的开销约 0.6 秒/帧，探针总共 6 帧，可以接受。
+    """
+    fast = _rapid_reader()
+    if not fast:
+        return None
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    out = []
+    for y0f, y1f in _OCR_BANDS:
+        box = (0, int(h * y0f), w, int(h * y1f))
+        c = im.crop(box)
+        c = c.resize((int(c.width * 2), int(c.height * 2)), Image.LANCZOS)
+        res, _ = fast(np.asarray(c)[:, :, ::-1])       # RapidOCR 要 BGR
+        for it in (res or []):
+            try:
+                bx, txt, sc = it[0], str(it[1]).strip(), float(it[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if sc < 0.5 or not txt:
+                continue
+            xs = [(p[0] / 2.0) / w for p in bx]
+            ys = [(p[1] / 2.0) / h + y0f for p in bx]
+            out.append({"x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys),
+                        "t": txt, "s": sc})
+    # 三条之间有重叠，同一条会被读两遍：按「文字 + 位置」去重，留分高的
+    dedup = []
+    for a in sorted(out, key=lambda d: -d["s"]):
+        if any(a["t"] == b["t"] and abs(a["y0"] - b["y0"]) < 0.008
+               and abs(a["x0"] - b["x0"]) < 0.01 for b in dedup):
+            continue
+        dedup.append(a)
+    return dedup
+
+
+def _same_line(a, b):
+    """两行是不是「同一处、文字没变」（OCR 偶尔差一个字，用相似度容忍）。"""
+    if abs(a["y0"] - b["y0"]) > 0.012 or abs(a["x0"] - b["x0"]) > 0.045:
+        return False
+    if a["t"] == b["t"]:
+        return True
+    import difflib
+    return difflib.SequenceMatcher(None, a["t"], b["t"]).ratio() >= 0.75
+
+
+def _slots(spots):
+    """spots = [[line, ...], ...]（每组相隔几秒）→ 槽位列表。
+
+    槽位 = 同一处文字的集合。要成为「歌名条」还需：组内出现（几秒内不变）、
+    跨组变化（十几分钟后换了歌）、不是纯数字（计时器）。
+    """
+    slots = []
+    for si, lines in enumerate(spots):
+        if not lines:
+            continue
+        keep = []
+        if len(lines) >= 2:
+            for a in lines[0]:
+                if any(_same_line(a, b) for b in lines[1]):
+                    keep.append(a)
+        else:
+            keep = list(lines[0])
+        for a in keep:
+            slots.append({"si": si, "x0": a["x0"], "y0": a["y0"], "x1": a["x1"],
+                          "y1": a["y1"], "t": a["t"], "s": a["s"]})
+    merged = []
+    for g in sorted(slots, key=lambda d: (d["y0"], d["x0"])):
+        hit = None
+        for m in merged:
+            if abs(m["y0"] - g["y0"]) <= 0.012 and abs(m["x0"] - g["x0"]) <= 0.045:
+                hit = m
+                break
+        if hit is None:
+            merged.append({"spots": {g["si"]}, "x0": g["x0"], "y0": g["y0"],
+                           "x1": g["x1"], "y1": g["y1"],
+                           "texts": {g["si"]: [g["t"]]}, "scores": [g["s"]]})
+        else:
+            hit["spots"].add(g["si"])
+            hit["x0"] = min(hit["x0"], g["x0"])
+            hit["y0"] = min(hit["y0"], g["y0"])
+            hit["x1"] = max(hit["x1"], g["x1"])
+            hit["y1"] = max(hit["y1"], g["y1"])
+            hit["texts"].setdefault(g["si"], []).append(g["t"])
+            hit["scores"].append(g["s"])
+    out = []
+    n = max(1, len(spots))
+    for m in merged:
+        reps = [max(v, key=len) for v in m["texts"].values()]
+        out.append({"x0": m["x0"], "y0": m["y0"], "x1": m["x1"], "y1": m["y1"],
+                    "spots": len(m["spots"]), "span": len(m["spots"]) / float(n),
+                    "uniq": len(set(reps)), "texts": reps,
+                    "h": m["y1"] - m["y0"], "w": m["x1"] - m["x0"],
+                    "score": float(np.mean(m["scores"])) if m["scores"] else 0.0,
+                    "timelike": bool(_TIME_LIKE.match(reps[0] if reps else ""))})
+    return out
+
+
+def _probe_frame(ff, url, out, t):
+    if os.path.exists(out):
+        return True
+    try:
+        subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-headers", _hdr(),
+                        "-ss", str(int(t)), "-i", url, "-frames:v", "1",
+                        "-q:v", "2", "-y", out],
+                       timeout=90, creationflags=NO_WINDOW,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL)
+    except Exception:
+        pass
+    return os.path.exists(out) and os.path.getsize(out) > 4096
+
+
+def probe_title_box(ff, url, dur, workdir):
+    """用 3 组 × 2 帧的整帧 OCR，找出「歌名条」的位置。
+
+    返回归一化框（含 blanks：要抹掉的计时器列）；找不出来返回 None，调用方用 FALLBACK_BOX。
+    成本：6 次 seek（720P 约 1~10 秒/次，视频镜像快慢差别很大），结果按 (cid, 时长) 缓存。
+    """
+    if not dur or dur < 120:
+        return None
+    d = os.path.join(workdir, "probe")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return None
+    spots, times = [], []
+    for si, f in enumerate((0.22, 0.50, 0.78)):
+        t = max(30.0, min(dur - 20.0, dur * f))
+        times.append(int(t))
+        got = []
+        for k in (0, 3):
+            p = os.path.join(d, "s%d_%d.jpg" % (si, int(t) + k))
+            if _probe_frame(ff, url, p, t + k):
+                got.append(p)
+        spots.append(got)
+    if sum(len(s) for s in spots) < 4:
+        return None
+    lines = []
+    for grp in spots:
+        one = None
+        for p in grp:
+            r = _norm_ocr(p)          # None = 没有 RapidOCR
+            if r is None:
+                return None
+            if r:
+                one = r
+                break
+        # ⚠️ 每个 spot 只留一帧代表：_slots 要的是「spot → 帧 → 行」三层结构，
+        #    直接塞「行列表」会退化成一层，取 slots 时把 dict 当 list 迭代。
+        lines.append([one or []])
+    cand = [c for c in _slots(lines)
+            if c["spots"] >= 2 and c["uniq"] >= 2 and not c["timelike"]
+            and c["h"] <= 0.10 and c["w"] >= 0.04]
+    if not cand:
+        return None
+
+    def rank(c):
+        name = 1.0 + (1.5 if any(_NAMEISH.search(t) for t in c["texts"]) else 0.0)
+        edge = 1.15 if (c["y0"] < 0.14 or c["y1"] > 0.80) else 1.0
+        return c["score"] * name * edge * (1 + min(3, c["uniq"] - 1)) * c["span"]
+
+    best = max(cand, key=rank)
+    line_h = max(0.012, best["h"])
+    # Now Playing 卡片是「歌名 / 歌手」上下两行，两行都随换歌变、分数几乎一样。
+    # 只在**紧贴在上方**（≤2.2 行高）且横向重叠的候选里换（那是歌名）；
+    # 不能简单取「最上面」—— 聊天列的位置比卡片更靠上，一秒就换一条，会被选中。
+    above = [c for c in cand
+             if 0 < best["y0"] - c["y0"] <= 2.2 * line_h
+             and c["x0"] < best["x1"] and c["x1"] > best["x0"]
+             and rank(c) >= rank(best) * 0.8]
+    if above:
+        best = max(above, key=lambda c: (rank(c), c["y0"]))
+    line_h = max(0.012, best["h"])
+    box = {
+        "x0": max(0.0, best["x0"] - line_h * 0.6),
+        "y0": max(0.0, best["y0"] - line_h * 0.7),
+        "x1": min(1.0, best["x1"] + line_h * 2.0),
+        "y1": min(1.0, best["y1"] + line_h * 0.7),
+        # 计时器/进度条：同一行上纯数字的槽位，裁剪后要把这些列抹平，
+        # 否则「00:01 → 00:02」每秒都在变，差分会被它们拉爆（等于没换歌也算换歌）。
+        # ⚠️ 抹的起点不能早于歌名右边界：OCR 给计时器框时会带上左边的音符图标，
+        #    按它给的 x0 抹，长歌名的尾巴会被一起削掉（实测「…STREAM LIVE (cover)」）。
+        "blanks": [(max(c["x0"], best["x1"]), min(1.0, c["x1"] + line_h * 0.4))
+                   for c in _slots(lines)
+                   if c["timelike"] and c["x1"] > best["x1"] + 1e-3],
+        "texts": best["texts"],
+        "src": "ocr",
+    }
+    return box
+
+
+def crop_expr(box):
+    """归一化框 → ffmpeg crop 表达式。"""
+    w = max(0.04, min(1.0, box["x1"] - box["x0"]))
+    h = max(0.010, min(1.0, box["y1"] - box["y0"]))
+    x = max(0.0, min(1.0 - w, box["x0"]))
+    y = max(0.0, min(1.0 - h, box["y0"]))
+    return "crop=iw*%.4f:ih*%.4f:iw*%.4f:ih*%.4f" % (w, h, x, y)
+
+
+def grab_frames(ff, url, workdir, step, box=None, timeout=1800,
                 dur=0, on_progress=None):
-    """一次抽帧：每 step 秒一帧，只裁 region、缩到 640 宽灰度。
+    """一次抽帧：每 step 秒一帧，只裁 box 那一小块、缩到 640 宽灰度。
 
     同时把**音频**转成 8kHz 单声道 PCM 落到 `_audio.pcm` —— 一次解码产出两样，
     不再为「音频校验」重拉一遍两小时的视频流（那样会多花一倍时间）。
 
-    ⚠️ 产物放在 **按配置分桶的子目录**（`v<区域版本>_s<步长>/`），旧的直接留着不删：
+    ⚠️ 产物放在 **按配置分桶的子目录**（`v<版本>_<框摘要>_s<步长>/`），旧的直接留着不删：
        本机把删除劫持到回收站，一次删上千帧会被安全钩子直接杀掉进程
        （`SAFE_DELETE_BULK_CONFIRM_REQUIRED`）。配置一变就换桶，天然失效。
 
     返回 (文件名列表, ffmpeg 报错尾段, 音频路径或 "", 实际帧目录)。
     """
-    sub = os.path.join(workdir, "v%d_s%g" % (REGION_VER, step))
+    box = box or FALLBACK_BOX
+    crop = crop_expr(box)
+    key = "%08x" % (abs(hash(crop)) & 0xFFFFFFFF)
+    sub = os.path.join(workdir, "v%d_%s_s%g" % (REGION_VER, key, step))
     os.makedirs(sub, exist_ok=True)
     mark = os.path.join(sub, "_meta.txt")
     audio = os.path.join(sub, "_audio.pcm")
     # 期望帧数：有总时长就能算出来。抽帧中途被打断时目录里是半截帧，
     # 只凭「区域/步长没变」就复用会把缺帧当成正常结果 —— 所以把帧数也写进标记里校验。
     expect = int(dur / step) + 1 if dur > 0 else 0
-    tag = "%s|%g|%d" % (region, step, expect)
+    tag = "%s|%g|%d" % (crop, step, expect)
     old = sorted(f for f in os.listdir(sub) if f.startswith("f_") and f.endswith(".png"))
     if old and os.path.exists(mark) and open(mark, encoding="utf-8").read().strip() == tag:
         if not expect or abs(len(old) - expect) <= max(3, int(expect * 0.02)):
             have_audio = audio if os.path.exists(audio) else ""
             return old, "", have_audio, sub
-    crop = REGIONS.get(region) or REGIONS["songline"]
-    hdr = "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA
+    hdr = _hdr()
     # -progress pipe:1 会按秒吐出 out_time_ms —— 用它换算「已处理 / 总时长」，
     # 否则长场（3~4 小时）抽帧要好几分钟，界面上只能看到固定不变的 10%。
     # stderr 写文件而不是 DEVNULL：抽帧为空时，真正的原因（403 / 直播中 / 连不上）
@@ -167,9 +417,34 @@ def grab_frames(ff, url, workdir, step, region="songline", timeout=1800,
     return files, tail, (audio if os.path.exists(audio) else ""), sub
 
 
-def load_frames(workdir, files):
-    """读进内存（640 宽灰度，单帧约 60KB，全片 1~2 千帧 ≈ 一百 MB）。"""
-    return [np.asarray(Image.open(os.path.join(workdir, f)), dtype=np.float32) for f in files]
+def _blank_spans(box):
+    """box 里的 blanks（归一化到整帧）→ 归一化到**条带内部**的列区间。"""
+    bw = max(1e-6, float(box["x1"]) - float(box["x0"]))
+    return [((float(a) - float(box["x0"])) / bw, (float(b) - float(box["x0"])) / bw)
+            for a, b in (box.get("blanks") or [])]
+
+
+def load_frames(workdir, files, box=None):
+    """读进内存（640 宽灰度）。box 里有 blanks 时把那些列抹成中位灰度。
+
+    抹列是为了计时器（`00:01 → 00:02` 每秒都在变）：不抹的话差分里全是它的噪声，
+    「有没有换歌」就被淹掉了 —— 这正是旧版把每一分钟都当一次换歌的原因之一。
+    中位灰度而不是纯黑：歌名行有时是白底黑字，抹成黑反而造出一道强边缘。
+    """
+    out = []
+    spans = _blank_spans(box) if box else []
+    for f in files:
+        a = np.asarray(Image.open(os.path.join(workdir, f)), dtype=np.float32)
+        if spans and a.size:
+            w = a.shape[1]
+            fill = float(np.median(a))
+            for lo, hi in spans:
+                c0 = int(round(max(0.0, min(1.0, lo)) * w))
+                c1 = int(round(max(0.0, min(1.0, hi)) * w))
+                if c1 > c0:
+                    a[:, c0:c1] = fill
+        out.append(a)
+    return out
 
 
 def diff_series(frames, step):
@@ -416,6 +691,12 @@ def clean_songname(text):
         if re.sub(r"[\s\W_]", "", head):
             s = head
     s = s.strip(" -_|·.,，。:：、\"'“”‘’")
+    # 卡片在没歌时显示的是「Nothing Playing / Now Playing」这类占位，不是歌名；
+    # 纯数字同理（计时器被读进来的时候）。两者都当「没读到」。
+    if re.fullmatch(r"[\d\s:：.·\-]+", s or ""):
+        return ""
+    if re.search(r"(nothing|now)\s*playing|暂无播放|无歌曲", s or "", re.I):
+        return ""
     # 只剩符号（如「&」「|」「/」）的一律当没读到；单字歌名是合法的（OCR 常漏字），保留
     if not re.sub(r"[\s\W_]", "", s):
         return ""
@@ -423,29 +704,40 @@ def clean_songname(text):
 
 
 def pick_name_line(text):
-    """OCR 常常一次读出**多行**（歌名行 + 下面一行的装饰字/字幕）。
+    """OCR 常常一次读出**多行**（歌名行 + 下面一行的歌手名/装饰字）。
 
-    直接整串清洗会把两行黏在一起（实测「峻呼呼的冬夭呀」+ 歌名混成一行）。
-    这里先按行拆，优先选**带「正在 / 歌名」前缀**的那行 —— 那是结构最明确的信号；
-    都不带前缀时选「有效字符最多」的一行，通常就是标题。
+    优先级：
+      ① 带「正在 / 歌名」前缀的那行 —— 结构最明确；
+      ② 只有 2~3 行时取**最上面**那行（Now Playing 卡片是「歌名 / 歌手」上下两行，
+         两行都随换歌变化，只有上面那行是歌名；取最长会拿到歌手名）；
+      ③ 行数更多时取「有效字符最多」的一行（大段文字里通常标题最长）。
     """
     lines = [l.strip() for l in str(text or "").splitlines() if l.strip()]
     if not lines:
         return ""
     pref = [l for l in lines
             if re.match(r"^\s*(正在|歌名|歇名|哥名|now\s*playing|playing)", l, re.I)]
-    cand = max(pref, key=len) if pref else max(
-        lines, key=lambda l: len(re.sub(r"[\s\W_]", "", l)))
+    if pref:
+        return clean_songname(max(pref, key=len))
+    if len(lines) <= 3:
+        for l in lines:
+            if _TIME_LIKE.match(l):
+                continue
+            if len(re.sub(r"[\s\W_]", "", l)) >= 2:
+                return clean_songname(l)
+    cand = max(lines, key=lambda l: len(re.sub(r"[\s\W_]", "", l)))
     return clean_songname(cand)
 
 
 def vote_names(vals):
     """多帧结果里挑一个。vals = [(歌名, 置信度)]。
 
-    先按「整串出现次数」投票：同一首歌的几帧大多读到同一串字。
-    都只出现一次时取**置信度最高**的那一帧，不要做字级合并 ——
-    实测按字合并会把「演（没什么大不了）」和「左（没什么大不了）」
-    拼成第三个错字，整串最高分反而更接近真相。
+    两种画风要分开处理，一条规则治不了：
+      · **静态标题**（「Heaven」「末路狂花」）：几帧读到的是同一串，出现次数最多的就是它；
+      · **滚动字幕**（长歌名会横向滚）：每帧只截到其中一段，「中央線の車窓から」会被读成
+        「中央線の車」「地の水塔見」… 这时没有任何一串占多数 —— 取**最长**的那串，
+        因为它包含的信息最多（多数投票反而会选中反复出现的短碎片）。
+    判据：某一串占全部帧的 40% 以上 → 当静态标题用多数；否则按长度取最完整的一串。
     """
     vals = [(n, s) for n, s in vals if n]
     if not vals:
@@ -455,9 +747,9 @@ def vote_names(vals):
     from collections import Counter
     cnt = Counter(n for n, _ in vals)
     top, c = cnt.most_common(1)[0]
-    if c >= 2:
+    if c >= max(2, len(vals) * 0.4):
         return top
-    return max(vals, key=lambda t: t[1])[0]
+    return max(vals, key=lambda t: (len(t[0]), t[1]))[0]
 
 
 def snap_to_hints(name, hints):
@@ -534,6 +826,57 @@ def audio_check(songs, levels, step):
             s["conf"] = 0.35
 
 
+def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
+    """音频维度的**补充切分**：一段里出现「长时间无声」= 两首之间真的断开了。
+
+    这是音频唯一能给分段带来的硬证据（其余音频信息读不出歌名，不做承诺）。
+    两条限制保证不误伤：「段长要超过本场中位数的 1.6 倍」才考虑切，
+    且要求 ≥6 秒连续近乎无声 —— 慢歌的轻声段、换气都不会有这么长的静音。
+    切出来的段标 src=audio、conf=0.55，面板上可看出是音频判的。
+    """
+    if not levels or len(songs) < 1:
+        return 0
+    med = float(np.median(levels))
+    if med <= 0.002:
+        return 0
+    quiet = med * 0.25
+    lens = [float(s["t1"]) - float(s["t0"]) for s in songs]
+    mid = float(np.median(lens)) if lens else 0.0
+    if mid <= 0:
+        return 0
+    out = []
+    n_cut = 0
+    for s in songs:
+        t0, t1 = float(s["t0"]), float(s["t1"])
+        if (t1 - t0) < mid * max_ratio:
+            out.append(s)
+            continue
+        a = int(max(0.0, t0 / step))
+        b = int(min(len(levels), t1 / step))
+        seg = levels[a:b]
+        # 找连续静音段（长度按 step 换算成秒）
+        cuts, run = [], 0
+        for i, v in enumerate(list(seg) + [1.0]):
+            if v <= quiet:
+                run += 1
+                continue
+            if run * step >= min_gap:
+                mid_t = (a + i - run / 2.0) * step
+                cuts.append(mid_t)
+            run = 0
+        keep = [t0] + [c for c in cuts if mid_piece <= c - t0 and t1 - c >= mid_piece] + [t1]
+        keep = sorted(set(round(x, 1) for x in keep))
+        for i in range(len(keep) - 1):
+            piece = dict(s)
+            piece.update(t0=keep[i], t1=keep[i + 1], src="audio",
+                         conf=round(min(0.55, float(s.get("conf") or 0.55)), 2))
+            out.append(piece)
+            n_cut += 1
+    if n_cut > len(songs):
+        songs[:] = sorted(out, key=lambda x: x["t0"])
+    return n_cut
+
+
 _RAPID = {"obj": None, "tried": False}
 
 
@@ -595,8 +938,18 @@ def _rapid_reader():
     return _RAPID["obj"] or None
 
 
+def _cjk(ch):
+    """这个字符算不算中日文字（决定同一行两段之间要不要加空格）。"""
+    return bool(ch) and ("\u3040" <= ch <= "\u9fff" or "\uff00" <= ch <= "\uffef")
+
+
 def _rapid_lines(reader, path):
-    """一张图 → (文本行, 平均置信度)。行按从上到下、从左到右拼。"""
+    """一张图 → (文本行, 平均置信度)。同一行的多个框会**拼回一行**。
+
+    为什么必须拼：RapidOCR 按检测框输出，同一行里中英混排（「鲜花（Live）」、
+    「vivi nell'aria (Remix)」）会被切成两个框。拼成两行之后，多帧投票会分别
+    投出「鲜花」和「(Live)」，最后按票数选中的可能是括号 —— 歌名就成了「(Live)」。
+    """
     im = Image.open(path).convert("RGB")
     arr = np.asarray(im)
     res, _elapse = reader(arr[:, :, ::-1])      # RapidOCR 要 BGR
@@ -610,37 +963,57 @@ def _rapid_lines(reader, path):
             continue
         if score < 0.5 or not str(txt).strip():
             continue
-        y = sum(p[1] for p in box) / max(1, len(box))
-        x = min(p[0] for p in box)
-        items.append((y, x, str(txt)))
+        ys = [p[1] for p in box]
+        items.append({"y": sum(ys) / max(1, len(ys)), "x": min(p[0] for p in box),
+                      "t": str(txt).strip()})
         scores.append(score)
-    items.sort(key=lambda t: (round(t[0] / 8.0), t[1]))
-    return "\n".join(t[2] for t in items), (sum(scores) / len(scores) if scores else 0.0)
+    rows = {}
+    for a in items:
+        rows.setdefault(round(a["y"] / (im.height * 0.55 + 1e-6)), []).append(a)
+    out = []
+    for k in sorted(rows):
+        row = sorted(rows[k], key=lambda b: b["x"])
+        line = ""
+        for b in row:
+            sep = "" if (line and _cjk(line[-1]) and _cjk(b["t"][0])) else " "
+            line = (line + sep + b["t"]).strip() if line else b["t"]
+        if line:
+            out.append(line)
+    return "\n".join(out), (sum(scores) / len(scores) if scores else 0.0)
 
 
-def _ocr_ready(src, dst):
-    """OCR 前处理：灰度拉伸 → 裁掉右侧 30%（留着只是背景/歌手名）→ 放大 2 倍。
+def _ocr_ready(src, dst, box=None):
+    """OCR 前处理：抹掉计时器列 → 灰度拉伸 → 放大到字高够大。
 
-    实测（「双人舞」那首的 4 帧）：直接喂 640×35 只有 1/4 帧读出字；
-    裁窄再放大到字高 ~40px 后 **4/4 帧都读出**。OCR 对字高非常敏感，
-    20px 以下的中文小字基本读不准。
+    裁剪框已经是**探针找到的那一行**（不再是整条顶部横幅），所以这里不再二次裁窄 ——
+    再裁会把长歌名的尾巴切掉（「vivi nell'aria (Remix)」只剩「(Remi」）。
+    720P 下这行原生字高约 30px（640 宽带子里），已经够读；
+    只有带子特别薄时（360P 源）才放大到 60px 以上。
     ⚠️ 不要再加二值化：实测细笔画会被削断，「雨爱」读成「祸黌」，整体反而更差。
     """
     im = Image.open(src).convert("L")
     a = np.asarray(im, dtype=np.float32)
+    spans = _blank_spans(box) if box else []
     if a.size:
+        if spans:
+            w = a.shape[1]
+            fill = float(np.median(a))
+            for lo, hi in spans:
+                c0 = int(round(max(0.0, min(1.0, lo)) * w))
+                c1 = int(round(max(0.0, min(1.0, hi)) * w))
+                if c1 > c0:
+                    a[:, c0:c1] = fill
         lo, hi = float(np.percentile(a, 5)), float(np.percentile(a, 95))
         if hi - lo > 8:
             a = np.clip((a - lo) * (255.0 / (hi - lo)), 0, 255)
             im = Image.fromarray(a.astype(np.uint8))
-    w, h = im.size
-    if w > 64:
-        im = im.crop((0, 0, int(w * 0.70), h))
-    im = im.resize((im.width * 2, im.height * 2), Image.LANCZOS)
+    scale = max(1, min(3, int(round(60.0 / max(8, im.height)))))
+    if scale > 1:
+        im = im.resize((im.width * scale, im.height * scale), Image.LANCZOS)
     im.save(dst)
 
 
-def ocr_names(frames_dir, files, songs, step, workdir, hints=None):
+def ocr_names(frames_dir, files, songs, step, workdir, hints=None, box=None):
     """给每首歌读一个歌名。返回与 songs 等长的列表（读不出就是空串）。
 
     两条通道：
@@ -657,12 +1030,14 @@ def ocr_names(frames_dir, files, songs, step, workdir, hints=None):
     picks, sample = [], []          # (首序号, 原图绝对路径)
     for k, s in enumerate(songs):
         t0, t1 = float(s.get("t0") or 0), float(s.get("t1") or 0)
-        # 歌名行只在换歌后的头一小段时间里显示（实测「双人舞」那首：
-        # 段中后段抽到的帧全是空的）。所以**密集扫段内前 60 秒**，
-        # 而不是在段里等距取 4 帧 —— 后者有 3/4 会落在「没有歌名」的时刻。
-        n_pts = max(1, min(12, int(max(0.0, t1 - t0 - 5) / step)))
+        # 均匀铺在**整首歌**里取 12 帧：
+        #   · 歌名行只在换歌后短暂显示 → 铺满整段才不会只落在「没有歌名」的时刻；
+        #   · 长歌名会横向滚动（「中央線の車窓から」）→ 铺满整段才能截到更多片段，
+        #     只取前 60 秒的话，滚动一圈没走完就只剩半截。
+        gap = max(step, (t1 - t0) / 12.0)
+        n_pts = max(1, min(24, int(max(0.0, t1 - t0 - 5) / gap)))
         for i in range(n_pts):
-            t = t0 + step * (i + 1)
+            t = t0 + gap * (i + 1)
             idx = int(round(t / step)) - 1
             if idx < 0 or idx >= len(files):
                 continue
@@ -678,9 +1053,28 @@ def ocr_names(frames_dir, files, songs, step, workdir, hints=None):
         if name:
             got.setdefault(k, []).append((name, float(score or 0)))
 
+    # 先把取样帧统一预处理（抹掉计时器列 + 拉伸 + 必要时放大）再交给识别器。
+    # ⚠️ 两条通道共用这一份图：直接喂原始帧时，同一行里的计时器「00:01」会被拼进
+    #    歌名（「末路狂花 00」），过滤器也就认不出「Nothing Playing」这种占位了。
+    odir = os.path.join(workdir, "_ocr")
+    try:
+        os.makedirs(odir, exist_ok=True)
+    except OSError:
+        return [""] * len(songs)
+    images = []
+    for n, p in enumerate(sample):
+        dst = os.path.join(odir, "s%05d.png" % n)
+        try:
+            _ocr_ready(p, dst, box)
+        except Exception:
+            dst = ""
+        images.append(dst)
+
     fast = _rapid_reader()
     if fast:
-        for k, p in zip(picks, sample):
+        for k, p in zip(picks, images):
+            if not p:
+                continue
             try:
                 txt, sc = _rapid_lines(fast, p)
                 _take(k, txt, sc)
@@ -695,19 +1089,6 @@ def ocr_names(frames_dir, files, songs, step, workdir, hints=None):
                            "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         if not (os.path.exists(ps1) and os.path.exists(exe)):
             return [""] * len(songs)
-        odir = os.path.join(workdir, "_ocr")
-        try:
-            os.makedirs(odir, exist_ok=True)
-        except OSError:
-            return [""] * len(songs)
-        images = []
-        for n, p in enumerate(sample):
-            dst = os.path.join(odir, "s%04d.png" % n)
-            try:
-                _ocr_ready(p, dst)
-            except Exception:
-                dst = ""
-            images.append(dst)
         keep = [n for n, p in enumerate(images) if p]
         if not keep:
             return [""] * len(songs)
@@ -767,13 +1148,20 @@ def _why_empty(tail):
     return "抽帧失败：" + tail.splitlines()[-1][:160]
 
 
-def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None, deep=False,
-        hints=None):
+def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
+        hints=None, cache_dir="", cookie=""):
     """完整流水线。progress(phase, ratio) 可选回调，供接口报进度。
 
+    顺序（v1.9.57 起）：
+      ① 取地址（720P，失败退 360P）
+      ② **探针找歌名条**（3 组 × 2 帧整帧 OCR）—— 主播各有各的画法，写死区域必错
+      ③ 按这个条带抽帧 + 转音频（一趟解码同时产出）
+      ④ 条带上做差分 → 切歌段；音频再做一次校验
+      ⑤ 用同一条带的高清帧读歌名（多帧投票 + 历史歌名纠错）
+
     deep（高强度识别）：抽帧更密、切点阈值更积极、最短时长下限降到 45 秒。
-    代价是帧数翻倍、OCR 也可能多读几段 —— 适合「歌与歌挨得很近」或漏切的场次。
-    hints：已知歌名（同主播历史结果 / 歌单），用于把 OCR 的形近字纠正回来。
+    cache_dir：帧缓存根目录（打包版由 serve.py 指到 %LOCALAPPDATA%，否则一次运行就丢）。
+    cookie：登录态（720P 需要）。region 传值可跳过探针、强制用老区域（调试用）。
     """
     t_start = time.time()
 
@@ -787,40 +1175,61 @@ def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None, deep=False
     ff = find_ffmpeg("")
     if not ff:
         raise RuntimeError("本机没找到 ffmpeg，无法抽帧")
+    COOKIE["v"] = cookie or COOKIE.get("v") or ""
     say("取播放地址", 0.02)
-    url, info_dur = video_meta(bvid, cid)
+    url, info_dur, qn = video_meta(bvid, cid)
     dur = float(dur or 0) or info_dur
-    workdir = os.path.join(ROOT, "tools", ".songcut", str(cid))
-    say("抽帧 + 音频（顺序解码，分钟级）", 0.10)
-    files, ferr, pcm, fdir = grab_frames(ff, url, workdir, step, region, dur=dur,
+    root = cache_dir or os.path.join(ROOT, "tools", ".songcut")
+    workdir = os.path.join(root, str(cid))
+    try:
+        os.makedirs(workdir, exist_ok=True)
+    except OSError:
+        workdir = os.path.join(ROOT, "tools", ".songcut", str(cid))
+        os.makedirs(workdir, exist_ok=True)
+
+    box = None
+    if region and region in REGIONS:
+        # 调试/兜底：用老区域，跳过探针
+        box = dict(FALLBACK_BOX)
+        box["blanks"], box["src"], box["texts"] = [], "region:" + region, []
+    if box is None:
+        say("定位歌名条（抽查画面文字）", 0.04)
+        try:
+            box = probe_title_box(ff, url, dur, workdir)
+        except Exception:
+            box = None
+        if box is None:
+            box = dict(FALLBACK_BOX)
+
+    say("抽帧 + 音频（顺序解码）", 0.10)
+    files, ferr, pcm, fdir = grab_frames(ff, url, workdir, step, box, dur=dur,
                                          on_progress=lambda p: say("抽帧 %d%%" % int(p * 100),
                                                                    0.10 + 0.45 * p))
     if not files:
         raise RuntimeError(_why_empty(ferr))
     say("读取帧", 0.55)
-    frames = load_frames(fdir, files)
+    frames = load_frames(fdir, files, box)
     say("计算差分", 0.65)
-    # 判定只用左侧 48%：区域从 0.28 加宽到 0.58 是为了 OCR 读全歌名，
-    # 但差分必须还按「歌名那一小块」算 —— 拿整条 0.58 做平均差会被右侧背景稀释，
-    # 实测歌数从 9 掉到 6（漏切）。
-    jw = max(64, int(frames[0].shape[1] * 0.48)) if frames else 0
-    jframes = [f[:, :jw] for f in frames] if jw else frames
-    diffs = diff_series(jframes, step)
+    # 条带已经是「歌名那一行」，整条都参与差分；计时器列已抹平（见 load_frames）。
+    diffs = diff_series(frames, step)
     peaks = find_peaks(diffs)
     say("判定歌名区间", 0.75)
     total_dur = dur or (len(frames) + 1) * step
     songs, thr, _scores, (has_songline, hv_sd), cls_stats = segment_songs(
-        jframes, diffs, step, min_len=45 if deep else 60,
+        frames, diffs, step, min_len=45 if deep else 60,
         sens=1.05 if deep else 1.15)
     say("音频校验（有没有人在唱）", 0.80)
+    levels = []
     try:
-        audio_check(songs, audio_levels(pcm, step), step)
+        levels = audio_levels(pcm, step)
+        audio_check(songs, levels, step)
+        audio_split(songs, levels, step)
     except Exception:
         pass
-    say("识别歌名（系统 OCR）", 0.84)
+    say("识别歌名（本地 OCR）", 0.84)
     names = [""] * len(songs)
     try:
-        names = ocr_names(fdir, files, songs, step, workdir, hints)
+        names = ocr_names(fdir, files, songs, step, workdir, hints, box)
     except Exception:
         names = [""] * len(songs)
     for s, nm in zip(songs, names):
@@ -829,13 +1238,14 @@ def run(bvid, cid, step=5.0, region="songline", dur=0, progress=None, deep=False
             s["conf"] = round(min(1.0, float(s.get("conf") or 0.0) + 0.15), 2)
     say("完成", 1.0)
     return {
-        "bvid": bvid, "cid": cid, "step": step, "region": region, "deep": bool(deep),
+        "bvid": bvid, "cid": cid, "step": step, "qn": qn, "deep": bool(deep),
+        "box": {k: box.get(k) for k in ("x0", "y0", "x1", "y1", "src", "texts")},
         "dur": round(total_dur, 1), "frames": len(frames), "peaks": len(peaks),
         "thr": round(thr, 2), "hasSongline": has_songline, "lineWidthSd": hv_sd,
         "rowClasses": cls_stats[:6], "named": sum(1 for s in songs if s.get("name")),
         "voiced": sum(1 for s in songs if (s.get("audio") is not None
                                           and float(s.get("audio") or 0) < 0.5)),
-        "hasAudio": bool(pcm),
+        "hasAudio": bool(levels),
         "songs": songs,
         "elapsed": round(time.time() - t_start, 1),
     }
@@ -846,17 +1256,19 @@ def main():
     ap.add_argument("--bvid", required=True)
     ap.add_argument("--cid", required=True)
     ap.add_argument("--step", type=float, default=5.0)
-    ap.add_argument("--region", default="songline", choices=list(REGIONS))
+    ap.add_argument("--region", default="", choices=[""] + list(REGIONS),
+                    help="留空 = 自动定位歌名条（推荐）；填值 = 强制用老区域")
     ap.add_argument("--dur", type=float, default=0)
+    ap.add_argument("--deep", action="store_true")
     ap.add_argument("--out")
     a = ap.parse_args()
-    r = run(a.bvid, a.cid, a.step, a.region, a.dur,
+    r = run(a.bvid, a.cid, a.step, a.region, a.dur, deep=a.deep,
             progress=lambda ph, ra: print("  [%3d%%] %s" % (int(ra * 100), ph)))
-    print("\n帧 %d / 峰值 %d / 歌 %d / 用时 %.1fs" % (
-        r["frames"], r["peaks"], len(r["songs"]), r["elapsed"]))
+    print("\n条带 %s / 帧 %d / 峰值 %d / 歌 %d / 用时 %.1fs" % (
+        r["box"]["src"], r["frames"], r["peaks"], len(r["songs"]), r["elapsed"]))
     for i, s in enumerate(r["songs"], 1):
-        print("  %2d  %6.0f–%-6.0f  %5.1f 分钟  conf=%.2f" % (
-            i, s["t0"], s["t1"], (s["t1"] - s["t0"]) / 60, s["conf"]))
+        print("  %2d  %6.0f–%-6.0f  %5.1f 分钟  conf=%.2f  %s" % (
+            i, s["t0"], s["t1"], (s["t1"] - s["t0"]) / 60, s["conf"], s.get("name") or ""))
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump(r, f, ensure_ascii=False, indent=1)

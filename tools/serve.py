@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.56"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.57"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2902,7 +2902,13 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
                 SONG_JOB["progress"] = round(float(ratio), 3)
                 SONG_JOB["elapsed"] = round(time.time() - SONG_JOB["started"], 1)
         hints = _song_hints(SONG_JOB.get("station") or "", cid)
-        r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep, hints=hints)
+        # 登录态 + 持久缓存目录：
+        #   · 有 sessdata 才能拿 720P（360P 的歌名行只有 8~12px，OCR 读不准）
+        #   · 帧缓存必须放 APPDIR：打包版 __file__ 在 %TEMP%\_MEI 里，放那儿每次启动都丢，
+        #     等于每次重跑都白抽一遍帧（2 小时的场次要多花好几分钟）
+        r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep, hints=hints,
+                        cache_dir=os.path.join(APPDIR, "tools", ".songcut"),
+                        cookie=sessdata())
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="完成", progress=1.0,
                             songs=r.get("songs") or [], frames=r.get("frames") or 0,
@@ -2910,7 +2916,13 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
                             hasSongline=bool(r.get("hasSongline")),
                             named=r.get("named") or 0,
                             voiced=r.get("voiced") or 0,
+                            box=r.get("box") or {},
+                            qn=r.get("qn") or 0,
                             elapsed=r.get("elapsed") or 0)
+    except Exception as e:
+        with SONG_LOCK:
+            SONG_JOB.update(running=False, phase="失败", error=str(e),
+                            elapsed=round(time.time() - SONG_JOB["started"], 1))
     except Exception as e:
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="失败", error=str(e),
@@ -2934,9 +2946,12 @@ def api_songcut_start(obj):
     except (TypeError, ValueError):
         step = 2.5 if deep else SONG_STEP_DEFAULT
     step = max(2.0 if deep else 3.0, min(15.0, step))
-    region = str(obj.get("region") or "songline")
-    if region not in ("songline", "center", "right-top"):
-        region = "songline"
+    # region 默认留空 = 让 songcut 先探针定位歌名条（v1.9.57 起）。
+    # 只有调试才显式传老区域，不再把「songline」当默认 —— 那个默认正是
+    # 羽咲这场裁到滚动弹幕、切出 120 首假歌的原因。
+    region = str(obj.get("region") or "")
+    if region and region not in ("songline", "center", "right-top"):
+        region = ""
     try:
         dur = float(obj.get("dur") or 0)
     except (TypeError, ValueError):
@@ -2950,7 +2965,7 @@ def api_songcut_start(obj):
         SONG_JOB = {"running": True, "cid": cid, "bvid": bvid, "station": sid,
                     "phase": "排队", "progress": 0.0, "songs": [], "frames": 0,
                     "peaks": 0, "hasSongline": False, "named": 0, "error": "",
-                    "started": time.time(), "elapsed": 0.0}
+                    "box": {}, "qn": 0, "started": time.time(), "elapsed": 0.0}
     threading.Thread(target=_songcut_worker, args=(bvid, cid, step, region, dur, deep),
                      daemon=True).start()
     return 200, {"ok": True, "cid": cid, "step": step, "deep": deep}
@@ -3002,7 +3017,35 @@ def api_songcut_apply(obj):
         name, n = _song_write(sid, cid, clean)
     except Exception as e:
         return 400, {"error": str(e)}
-    return 200, {"ok": True, "count": n, "file": name}
+    # 同时写成**分段**（segments.js）：歌切结果就是「这一场的分段」，
+    # 只写 songs.js 的话左侧「本场分段」永远是空的 —— 用户点了「应用到本场」
+    # 却看不到任何分段，就是这个缺口（v1.9.57 修）。
+    nseg = 0
+    try:
+        # ⚠️ 不能过 _clean_segments：它会把「上一首的结尾 == 下一首的开头」并成一段
+        #    （`s.start <= out[-1].end` 就合并），而歌切出来的段落**本来就是首尾相接**的，
+        #    过一遍就只剩一整段，面板上看着像没切。这里只做排序 + 防重叠。
+        segs, prev_end = [], 0.0
+        for it in clean:
+            a = max(prev_end, float(it["t0"]))
+            b = float(it["t1"])
+            if b - a < 5:
+                continue
+            segs.append({"start": int(round(a)), "end": int(round(b)),
+                         "label": (it.get("name") or "")[:40]})
+            prev_end = b
+        if segs:
+            st = find_station(str(sid))
+            # 必须按**请求里的**主播定位目录：station_dir() 默认取「当前主播」，
+            # 而识别可以在非当前主播的场次上跑（左栏多选「在看谁」时就是这样）。
+            path = os.path.join(station_dir(st), "segments.js") if st else segments_file()
+            data = _read_segments_file(path)
+            data[cid] = segs
+            _write_segments_file(path, data)
+            nseg = len(segs)
+    except Exception as e:
+        print("[songcut] 写分段失败：%s" % e)
+    return 200, {"ok": True, "count": n, "file": name, "segments": nseg}
 
 
 # ---------------------------------------------------------------- 录播姬（v1.9.15）

@@ -5800,7 +5800,7 @@
         + '<code>tools/auto_segments.py</code> 自动标注，或在「标注」里手工标。</div>';
     } else {
       var curIdx = chapterIndexNow();
-      var n = 0, estN = 0;
+      var n = 0, estN = 0, songN = 0;
       groups.forEach(function (g) {
         if (!g.segs.length) return;
         if (groups.length > 1) segHtml += '<div class="chap-part">分P ' + g.page + '</div>';
@@ -5827,6 +5827,11 @@
           var text = null, src = '', kind = '';
           if (L && L.label) {
             text = L.label; src = '内容来自人工读帧'; kind = 'manual';
+          } else if (s.label) {
+            /* 自动歌切写进 segments.js 的分段自带 label（歌名）。
+               不认这一个字段的话，「应用歌切」之后这一栏只剩时间，看起来像没生效。 */
+            text = s.label; src = '自动歌切识别出的歌名'; kind = 'named';
+            songN++;
           } else if (S) {
             // 歌单与登记次数对得上才敢按序号取歌名 —— 对不上说明有漏读/多读，
             // 错位标歌名比不标更糟
@@ -5887,9 +5892,12 @@
     }
     var note2 = document.getElementById('strip-left-note');
     if (note2) {
-      note2.textContent = estN
-        ? '第 N 次 = 已唱第 N 次登记 · 其中 ' + estN + ' 段为估算'
-        : '第 N 次 = 已唱第 N 次登记';
+      /* ⚠️ 这一行原来是「第 N 次 = 已唱 N 次登记」——只对「按画面已唱浮层切的段」成立。
+         自动歌切生成的段没有「登记」这回事，继续这么写会让人以为歌名是自动登记的。 */
+      note2.textContent = songN
+        ? '共 ' + songN + ' 段带歌名 · 由「自动歌切」识别，可重跑或直接改'
+        : (estN ? '第 N 次 = 已唱第 N 次登记 · 其中 ' + estN + ' 段为估算'
+                : '第 N 次 = 已唱第 N 次登记');
     }
     var html = songHtml + segHtml;
     el.stripLeftBody.innerHTML = html;
@@ -6521,10 +6529,16 @@
           if (el.scNote) {
             var named = Math.round(d.named || 0);
             var voiced = Math.round(d.voiced || 0);
+            /* 没装上 OCR 增强包时探针跑不起来，只能退回左上角那条老区域 ——
+               这时分段和歌名都可能偏，必须说清楚，否则用户只会觉得「又不准了」。 */
+            var weak = d.box && d.box.src === 'fallback';
             el.scNote.textContent = '识别完成：' + got.length + ' 首'
               + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
               + (voiced ? '，另有 ' + voiced + ' 首音频偏静、可能不是歌' : '')
-              + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。可改起止时间与歌名，再点「应用到本场」。';
+              + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。'
+              + (weak ? '⚠️ 没定位到「歌名条」（多半是没装 OCR 增强包），'
+                      + '这次退回固定区域，分段可能偏多或偏少。' : '')
+              + '可改起止时间与歌名，再点「应用到本场」。';
           }
         } else {
           scRender([]);
@@ -6595,17 +6609,27 @@
          当前这一支不动（正在听的位置不能被重排扯走）。 */
       window.SONGS = window.SONGS || {};
       window.SONGS[String(scState.cid)] = scState.songs.slice();
+      /* 歌切结果同时就是这一场的分段（后端已写进 segments.js）：
+         内存这份也要跟着更新，否则左侧「本场分段」永远显示「本场暂无分段」——
+         用户点了「应用到本场」却什么都看不到，就是这个缺口。 */
+      window.SEGMENTS = window.SEGMENTS || {};
+      window.SEGMENTS[String(scState.cid)] = scState.songs.map(function (s) {
+        return { start: Math.round(+s.t0 || 0), end: Math.round(+s.t1 || 0),
+                 label: String(s.name || '') };
+      });
       syncSetRows();
+      try { renderChapters(); } catch (e) { /* 面板没打开时渲染失败不影响写入结果 */ }
       if (el.scNote) {
-        el.scNote.textContent = state.songcut
-          ? '已写入 ' + x.d.count + ' 首。自动歌切已开：切到下一支起按这份歌单走。'
-          : '已写入。播放器的「仅播放唱歌」下次加载会按这份歌单走（也可以在播放器设置里打开「自动歌切」）。';
+        el.scNote.textContent = '已写入 ' + x.d.count + ' 首'
+          + (x.d.segments ? '，并生成了 ' + x.d.segments + ' 段「本场分段」' : '')
+          + (state.songcut ? '。自动歌切已开：切到下一支起按这份歌单走。'
+                           : '。可在播放器设置里打开「自动歌切」只播这些段落。');
       }
       if (el.scApply) el.scApply.disabled = false;
     }).catch(function (e) { pvToast('写入失败：' + e); });
   }
 
-  function openSongcut() {
+  function openSongcut(auto) {
     var seg = currentSeg();
     if (!seg) { pvToast('还没有正在播放的场次'); return; }
     setView('live');
@@ -6632,10 +6656,15 @@
           scRender(d.saved);
           if (el.scNote) el.scNote.textContent = '已载入上次保存的 ' + d.saved.length + ' 首，可以直接改。';
         } else if (el.scNote) {
-          el.scNote.textContent = '这一场还没识别过。点「开始识别」，后台大约需要 1~2 分钟。';
+          el.scNote.textContent = '这一场还没识别过。点「开始识别」，后台跑（1 小时内的场次约 3~5 分钟，长场更久）。';
+          // 首页那个「自动歌切」入口是一键直达：没有旧结果就直接开始，少点一次
+          if (auto) scStart();
         }
       })
-      .catch(function () { if (el.scNote) el.scNote.textContent = '读取失败，可以直接点「开始识别」。'; });
+      .catch(function () {
+        if (el.scNote) el.scNote.textContent = '读取失败，可以直接点「开始识别」。';
+        if (auto) scStart();
+      });
   }
 
   function closeSongcut() {
@@ -8376,6 +8405,20 @@
 
     /* 自动歌切：入口在设置页，面板在播放器下方。识别全部走后端。 */
     if (el.btnOpenSongcut) el.btnOpenSongcut.addEventListener('click', openSongcut);
+    // 首页入口：一键直达。openSongcut(true) 在没有旧结果时直接开始识别。
+    if (el.btnAutoSongcut) el.btnAutoSongcut.addEventListener('click', function () {
+      openSongcut(true);
+    });
+    // 影院模式下的同一入口（那时 #view-live 的动作行不显示，只剩这一栏）
+    // ⚠️ 影院模式下面板本身是 display:none（body.theater .chapters-panel{display:none}），
+    //    不先退回普通视图就会出现「点了按钮什么都没有」——「保存片段」也是这么做的。
+    if (el.btnStripSongcut) el.btnStripSongcut.addEventListener('click', function () {
+      if (document.body.classList.contains('theater')) {
+        var th = document.getElementById('btn-theater');
+        if (th) th.click();
+      }
+      openSongcut(true);
+    });
     bindRecorder();
     if (el.scRun) el.scRun.addEventListener('click', scStart);
     /* 自动歌切：高强度识别的勾选状态记在本机（默认关） */
@@ -10802,6 +10845,8 @@
       btnOpenChapters: document.getElementById('btn-open-chapters'),
       btnOpenMark: document.getElementById('btn-open-mark'),
       btnOpenSongcut: document.getElementById('btn-open-songcut'),
+      btnAutoSongcut: document.getElementById('btn-auto-songcut'),
+      btnStripSongcut: document.getElementById('btn-strip-songcut'),
       songcutPanel: document.getElementById('songcut-panel'),
       songcutSub: document.getElementById('songcut-sub'),
       songcutNote: document.getElementById('songcut-note'),

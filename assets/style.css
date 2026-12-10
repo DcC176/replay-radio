@@ -1980,6 +1980,29 @@ body.view-multi .pv-ratewrap { display: none; }
 body.theater .strip-fold { display: flex; }
 .strip-fold:hover { background: rgba(var(--ink), .16); color: var(--text); }
 .strip-fold svg { width: 11px; height: 11px; display: block; }
+/* 首页「自动歌切」入口：单独一行，不挤在标题行里。
+   ⚠️ 只写一个类，不要在别的规则里用 `.btn small` 那种组合去覆盖它 ——
+      类选择器特异性会把 padding/字号顶掉，文字溢出胶囊（v1.9.34 的教训）。 */
+.strip-tools {
+  display: flex;
+  margin: -4px 0 8px;
+  padding-left: 2px;
+}
+.strip-act {
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(var(--ink), .08);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-fine);
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.strip-act:hover { background: rgba(var(--red), .18); color: var(--text); }
+.strip-act:disabled { opacity: .5; cursor: default; }
 /* 分段标签的来源说明：截图里的「第16首」其实是第 16 次登记，不写清楚就会被
    当成全场第 16 首（用户 2026-11-10 反馈的误标）。 */
 .strip-note {

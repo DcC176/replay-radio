@@ -393,6 +393,13 @@ window.__BOOT_T0 = Date.now();
         </svg>
       </button>
     </div>
+    <!-- 首页「自动歌切」入口：单独一行，不挤在标题行里。
+         ⚠️ 侧栏最窄时标题 + 「共 N 段」已经把一行占满，按钮塞进去会被压成两行
+            （「自动歌 / 切」），看着像坏了。 -->
+    <div class="strip-tools">
+      <button class="strip-act" id="btn-strip-songcut" type="button"
+              title="识别这一场里每首歌的起止与歌名">自动歌切</button>
+    </div>
     <div class="strip-note" id="strip-left-note">第 N 次 = 画面「已唱」第 N 次登记 · 约 N 首 = 按段长估算</div>
     <div class="strip-body" id="strip-left-body"></div>
   </aside>
@@ -408,6 +415,10 @@ window.__BOOT_T0 = Date.now();
         <button class="btn ghost" data-action="resync">回到直播</button>
         <button class="btn ghost" id="btn-clip" type="button"
                 title="在分段列表里多选，保存为 mp4">保存片段</button>
+        <!-- 自动歌切入口（v1.9.57）：首页一键直达 —— 打开这一场的歌切面板，
+             没有旧结果就直接开跑；识别完「应用到本场」会同时生成左侧「本场分段」。 -->
+        <button class="btn ghost" id="btn-auto-songcut" type="button"
+                title="识别这一场里每首歌的起止与歌名（结果同时生成本场分段）">自动歌切</button>
         <!-- 频道时间轴的铺排顺序（三选一）。⚠️ 与列表头那个「排序」不是一回事：
              那个只管列表怎么排，这个决定频道按什么顺序往下放。
              顺序=最早→最新，倒叙=最新→最早，随机=稳定洗牌（刷新不会重排）。 -->
@@ -1421,8 +1432,9 @@ window.__BOOT_T0 = Date.now();
         <label class="seg-auto" style="margin-top:10px">自动歌切
           <button class="btn small ghost" id="btn-open-songcut" type="button">识别本场的歌</button>
         </label>
-        <p class="live-note">在后台分析画面里的「歌名」行，切出每一首歌的起止并读出歌名
-          （约 1~2 分钟）。结果可以在面板里改时间/改歌名，再写回本机。
+        <p class="live-note">先在这期画面上定位「歌名」那一行（各主播位置不同：顶部横幅、左下角
+          Now Playing 卡片都可能），再切出每首歌的起止并读出歌名。
+          结果可以在面板里改时间/改歌名，点「应用到本场」会同时生成左侧「本场分段」。
           <b>开关在播放器的「设置」（齿轮）里</b>：打开后只播这些歌曲段落。</p>
         <p class="live-note">在播放器上直接标出「唱歌 / 聊天 / 视频」的起止点。
           两个面板都显示在播放器上，点了会先切回录播页再打开。</p>
@@ -1962,8 +1974,9 @@ window.__BOOT_T0 = Date.now();
       <div class="qp-h">自动歌切<span id="songcut-sub"></span>
         <button class="btn small ghost sc-close" id="songcut-close" type="button">关闭</button>
       </div>
-      <div class="chap-note" id="songcut-note">按画面左上角的「歌名」行自动切出每首歌的起止。
-        识别在本机后台跑，前端只负责显示进度；结果可以改。</div>
+      <div class="chap-note" id="songcut-note">先在这期画面里定位「歌名」那一行（主播各写各的位置），
+        再按它切出每首歌的起止并读出歌名。识别在本机后台跑，长场要十几分钟；
+        结果可以改，点「应用到本场」会同时生成本场分段。</div>
       <div class="sc-bar">
         <button class="btn small primary" id="songcut-run" type="button">开始识别</button>
         <button class="btn small ghost" id="songcut-apply" type="button" disabled>应用到本场</button>
