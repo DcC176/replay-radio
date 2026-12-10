@@ -5364,6 +5364,7 @@
     setRowState('mirror', !!state.mirror);
     setRowState('loop', state.loop === 'one');
     setRowState('autonext', !!state.autoNext);
+    setRowState('songcut', !!state.songcut);
     if (el.setRateVal && el.player) {
       el.setRateVal.textContent = rateText(el.player.playbackRate || 1);
     }
@@ -5469,20 +5470,19 @@
     el.btnSkip.title = n ? ('已标注 ' + n + ' 个分P') : '还没有任何标注，先在「标注」里标出片段';
   }
 
-  /* 自动歌切开关（播放器控制条）的显示。开/关必须一眼看出来：
-     控制条上其它文字按钮点下去都会开面板，只有它是常驻状态。 */
-  function syncSongcut() {
-    var b = el.btnSongcut;
-    if (!b) return;
-    var on = !!state.songcut;
-    var n = Object.keys(window.SONGS || {}).length;
-    b.textContent = '自动歌切：' + (on ? '开' : '关');
-    b.classList.toggle('on', on);
-    b.setAttribute('aria-pressed', String(on));
-    b.title = on
-      ? '自动歌切已开：只播放已识别的歌曲段落，聊天与空白自动跳过'
-      : (n ? '自动歌切已关：按分段规则播放（已有 ' + n + ' 个分P 的歌单）'
-           : '自动歌切已关：还没有识别过歌曲段落，先在左侧「自动歌切」面板识别一场');
+  /* 自动歌切开关（v1.9.56 起在「播放器 → 设置」里）。
+     只改排期取哪几秒，正在播的这一支与它的进度原样保留 —— 与「跳过空白」同一套做法。 */
+  function toggleSongcut() {
+    var cur = state.cycle.segments ? state.cycle.segments[state.segIndex] : null;
+    var keepCid = cur ? cur.cid : null;
+    var keepAt = cur ? cur.t0 + (cyclePos() - cur.start) : null;
+    state.songcut = !state.songcut;
+    store.set('xl_songcut', state.songcut);
+    state.exemptCid = keepCid;
+    rebuildCycle(true);
+    if (cur) aimCycleAt(keepCid, keepAt);
+    syncSetRows();
+    if (state.view === 'schedule') renderSchedule();
   }
 
   /* ---------------------------------------------------------- 片段标注 */
@@ -6520,8 +6520,10 @@
           scRender(got);
           if (el.scNote) {
             var named = Math.round(d.named || 0);
+            var voiced = Math.round(d.voiced || 0);
             el.scNote.textContent = '识别完成：' + got.length + ' 首'
               + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
+              + (voiced ? '，另有 ' + voiced + ' 首音频偏静、可能不是歌' : '')
               + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。可改起止时间与歌名，再点「应用到本场」。';
           }
         } else {
@@ -6593,11 +6595,11 @@
          当前这一支不动（正在听的位置不能被重排扯走）。 */
       window.SONGS = window.SONGS || {};
       window.SONGS[String(scState.cid)] = scState.songs.slice();
-      syncSongcut();
+      syncSetRows();
       if (el.scNote) {
         el.scNote.textContent = state.songcut
           ? '已写入 ' + x.d.count + ' 首。自动歌切已开：切到下一支起按这份歌单走。'
-          : '已写入。播放器的「仅播放唱歌」下次加载会按这份歌单走（也可以打开播放器上的「自动歌切」）。';
+          : '已写入。播放器的「仅播放唱歌」下次加载会按这份歌单走（也可以在播放器设置里打开「自动歌切」）。';
       }
       if (el.scApply) el.scApply.disabled = false;
     }).catch(function (e) { pvToast('写入失败：' + e); });
@@ -7997,6 +7999,8 @@
         } else if (act === 'autonext') {
           setAutoNext(!state.autoNext);
           syncSetRows();
+        } else if (act === 'songcut') {
+          toggleSongcut();
         } else if (act === 'rate' || act === 'fit') {
           var list = act === 'rate' ? el.setRateList : el.setFitList;
           collapseSubs(list.hidden ? act : '');
@@ -8512,21 +8516,6 @@
       if (state.view === 'schedule') renderSchedule();
     });
 
-    /* 自动歌切开关：与「跳过空白」同一套「不打断当前支」的做法 ——
-       它只改排期从哪几秒取，正在播的这一支和它的进度必须原样保留。 */
-    el.btnSongcut.addEventListener('click', function () {
-      var cur = state.cycle.segments ? state.cycle.segments[state.segIndex] : null;
-      var keepCid = cur ? cur.cid : null;
-      var keepAt = cur ? cur.t0 + (cyclePos() - cur.start) : null;
-      state.songcut = !state.songcut;
-      store.set('xl_songcut', state.songcut);
-      state.exemptCid = keepCid;
-      rebuildCycle(true);
-      if (cur) aimCycleAt(keepCid, keepAt);
-      syncSongcut();
-      if (state.view === 'schedule') renderSchedule();
-    });
-
 
     el.btnMarkUndo.addEventListener('click', function () {
       if (state.pendingStart) {           // 只撤「记了起点还没记终点」的那一次
@@ -8899,7 +8888,7 @@
     syncPlayOptions();
     syncSound();
     syncSkip();
-    syncSongcut();
+    syncSetRows();
     runPendingPlay();          // 用户刚才可能在清单到位之前就点了播放
 
     var h = parseInt(state.horizon, 10);
@@ -10905,7 +10894,6 @@
       setMore: document.getElementById('set-more'),
       btnReloadPlayer: document.getElementById('btn-reload-player'),
       btnSkip: document.getElementById('btn-skip'),
-      btnSongcut: document.getElementById('btn-songcut-auto'),
       chaptersPanel: document.getElementById('chapters-panel'),
       chaptersSub: document.getElementById('chapters-sub'),
       chapList: document.getElementById('chap-list'),

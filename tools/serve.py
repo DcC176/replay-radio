@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.55"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.56"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2871,6 +2871,27 @@ def _song_write(sid, cid, songs):
     return os.path.basename(p), len(songs)
 
 
+def _song_hints(sid, cid=""):
+    """已知歌名，供 OCR 结果纠错：同一主播**其它场次**里已经确认过的名字。
+
+    通用版不内置曲库，但同一主播会反复唱同一批歌 —— 历史结果就是最可靠的候选。
+    别把本场的旧结果算进来：那正是要重新识别的对象。
+    """
+    out = []
+    try:
+        m = _read_js_map(_song_js_path(sid), "SONGS")
+    except Exception:
+        return out
+    for c, arr in (m or {}).items():
+        if str(c) == str(cid):
+            continue
+        for it in (arr or []):
+            n = str((it or {}).get("name") or "").strip()
+            if n and n not in out:
+                out.append(n)
+    return out[:400]
+
+
 def _songcut_worker(bvid, cid, step, region, dur, deep=False):
     global SONG_JOB
     try:
@@ -2880,13 +2901,15 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
                 SONG_JOB["phase"] = phase
                 SONG_JOB["progress"] = round(float(ratio), 3)
                 SONG_JOB["elapsed"] = round(time.time() - SONG_JOB["started"], 1)
-        r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep)
+        hints = _song_hints(SONG_JOB.get("station") or "", cid)
+        r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep, hints=hints)
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="完成", progress=1.0,
                             songs=r.get("songs") or [], frames=r.get("frames") or 0,
                             peaks=r.get("peaks") or 0,
                             hasSongline=bool(r.get("hasSongline")),
                             named=r.get("named") or 0,
+                            voiced=r.get("voiced") or 0,
                             elapsed=r.get("elapsed") or 0)
     except Exception as e:
         with SONG_LOCK:

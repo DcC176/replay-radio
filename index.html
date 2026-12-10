@@ -1421,8 +1421,9 @@ window.__BOOT_T0 = Date.now();
         <label class="seg-auto" style="margin-top:10px">自动歌切
           <button class="btn small ghost" id="btn-open-songcut" type="button">识别本场的歌</button>
         </label>
-        <p class="live-note">在后台分析画面里的「歌名」行，切出每一首歌的起止（约 1~2 分钟）。
-          结果可以在面板里改时间/填歌名，再写回本机。</p>
+        <p class="live-note">在后台分析画面里的「歌名」行，切出每一首歌的起止并读出歌名
+          （约 1~2 分钟）。结果可以在面板里改时间/改歌名，再写回本机。
+          <b>开关在播放器的「设置」（齿轮）里</b>：打开后只播这些歌曲段落。</p>
         <p class="live-note">在播放器上直接标出「唱歌 / 聊天 / 视频」的起止点。
           两个面板都显示在播放器上，点了会先切回录播页再打开。</p>
       </div>
@@ -1746,14 +1747,6 @@ window.__BOOT_T0 = Date.now();
             <button class="pv-ic pv-txt pv-qnbtn" id="btn-parts" type="button"
                     aria-haspopup="menu" aria-expanded="false" title="选择分P">分P</button>
           </span>
-          <!-- 自动歌切（v1.9.55）：开 = 只按「自动歌切」识别出的歌曲段落铺排，
-               聊天/空白整段跳过；关 = 维持原有的分段规则。只改排期取哪几秒，
-               不碰播放/暂停/拖动，也不改播放顺序。 -->
-          <span class="pv-popwrap" id="songcut-wrap">
-            <button class="pv-ic pv-txt pv-qnbtn pv-sw" id="btn-songcut-auto" type="button"
-                    aria-pressed="false"
-                    title="自动歌切：只播放已识别的歌曲段落">自动歌切：关</button>
-          </span>
           <!-- 倍速：与 B 站点播页一样放在清晰度右侧；直播流没有倍速，按视图隐藏 -->
           <span class="pv-ratewrap" id="rate-wrap">
             <button class="pv-ic pv-txt" id="ctrl-rate" type="button" title="播放速度">1.0x</button>
@@ -1785,6 +1778,15 @@ window.__BOOT_T0 = Date.now();
               <div class="set-row" data-act="autonext" role="menuitemcheckbox"
                    aria-checked="true" tabindex="0">
                 <span class="set-label">自动连播</span>
+                <span class="set-sw" aria-hidden="true"><i></i></span>
+              </div>
+              <!-- 自动歌切（v1.9.56）：从控制条收进设置面板。
+                   开 = 只播「自动歌切」识别出的歌曲段落（聊天/空白跳过）；
+                   关 = 维持原有分段规则。只改排期取哪几秒，不碰播放/暂停/拖动。 -->
+              <div class="set-row" data-act="songcut" role="menuitemcheckbox"
+                   aria-checked="false" tabindex="0"
+                   title="只播放自动歌切识别出的歌曲段落，聊天与空白自动跳过">
+                <span class="set-label">自动歌切</span>
                 <span class="set-sw" aria-hidden="true"><i></i></span>
               </div>
               <div class="set-row set-sub" data-act="rate" role="menuitem"
