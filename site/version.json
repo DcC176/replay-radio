@@ -1,10 +1,10 @@
 {
-  "version": "1.9.54",
-  "name": "ReplayRadio-v1.9.54.exe",
-  "size": 56522045,
-  "sha256": "f9d6b4f306f18d2ce6ff9e90bb0812c43ee12efe221b4199a00eb4862422ce81",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.54/ReplayRadio-v1.9.54.exe",
-  "published": "2026-12-09T14:38:39Z",
-  "notes": "网页在后台待久也不会退出；直播连接与画面恢复；被限流时界面不再变黑、等待时间不再越拖越长",
+  "version": "1.9.61",
+  "name": "ReplayRadio-v1.9.61.exe",
+  "size": 57586160,
+  "sha256": "48ef53f948097e724715be70988329942273bdc1ee4f47eada6b36fb32b5745d",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.61/ReplayRadio-v1.9.61.exe",
+  "published": "2026-12-11T18:10:58Z",
+  "notes": "歌名识别来源简化为两档并修好切换报错；Release 另附 OCR 增强包与插件全量包，页面内有使用说明",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
