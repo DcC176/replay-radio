@@ -7338,3 +7338,24 @@ body.view-board .views { max-width: none; }
 }
 .sc-opt input { accent-color: var(--red); }
 .sc-opt em { font-style: normal; font-size: var(--fs-fine); color: var(--muted); }
+
+/* 歌名识别来源（设置 → 分段与标注）：下拉 + 路径输入。
+   两处都必须显式定宽高 —— `.seg-auto` 是 flex 行，`.live-card input{flex:1}` 会给
+   文本框撑满，而 select 没写 flex 时会被压成内容宽度、文字被裁。 */
+.seg-auto .sc-sel,
+.seg-auto .sc-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: var(--fs-sub);
+  font-family: inherit;
+}
+.seg-auto .sc-sel { cursor: pointer; }
+.seg-auto .sc-path { cursor: text; }
+.seg-auto .sc-sel:focus,
+.seg-auto .sc-path:focus { border-color: color-mix(in srgb, var(--red) 55%, transparent); }

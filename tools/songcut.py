@@ -665,8 +665,17 @@ _NAME_PREFIX = re.compile(
     r"\s*[:：]?\s*", re.I)
 # 「歌名 - 歌手」/「歌名 — 歌手」：歌名在前，歌手在后。OCR 常把歌手读成乱码，
 # 取前半既去掉噪声，也让「- 」后面的残字不再污染结果。
-# ⚠️ 必须包含**全角**「－」（U+FF0D）—— RapidOCR 输出的是全角，半角的 `-` 匹配不到。
-_NAME_SPLIT = re.compile(r"\s*[-－—–−|｜]\s*")
+# ⚠️ 连字符**必须有一侧是空格**才算分隔符：
+#    歌名里本来就常有裸连字符（「W-B-X ~W-Boiled Extreme~」），
+#    以前按裸 `-` 就切，结果整首只剩一个「W」（实测羽咲那场第 6 段）。
+#    全角「－」「—」「–」与竖线仍按分隔符处理（那是叠字条目的固定格式）。
+_NAME_SPLIT = re.compile(r"\s+[-－—–−]\s*|[-－—–−]\s+|\s*[|｜]\s*")
+
+# 画面里可能出现的**播放器/网络报错**（B 站 CDN 限流时的贴纸）。这些不是歌名。
+# 实测羽咲那场有 3 段被读成「Too much connections in one minute, Please try later」。
+_ERR_TEXT = re.compile(r"too\s*much\s*connection|please\s*try\s*later|try\s*again|"
+                       r"connection\s*(?:reset|refused)|network\s*error|"
+                       r"载入失败|连接失败|网络错误|请稍后重试", re.I)
 
 
 def clean_songname(text):
@@ -697,8 +706,14 @@ def clean_songname(text):
         return ""
     if re.search(r"(nothing|now)\s*playing|暂无播放|无歌曲", s or "", re.I):
         return ""
+    # 播放器/网络报错贴纸不是歌名
+    if _ERR_TEXT.search(s or ""):
+        return ""
     # 只剩符号（如「&」「|」「/」）的一律当没读到；单字歌名是合法的（OCR 常漏字），保留
     if not re.sub(r"[\s\W_]", "", s):
+        return ""
+    # 单个 ASCII 字母（「W」「V」）几乎必然是滚动字幕被切下的碎片 —— 中文单字歌名才保留
+    if len(s) == 1 and s.isascii():
         return ""
     return s[:60]
 
@@ -880,26 +895,104 @@ def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
 _RAPID = {"obj": None, "tried": False}
 
 
+def _pack_root():
+    """OCR 增强包的「用户级」位置：%LOCALAPPDATA%\\ReplayRadio。"""
+    la = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(la, "ReplayRadio")
+
+
 def _ocr_pack_dirs():
     """高精度 OCR 包可能放的位置（按优先级）。
 
     不塞进 EXE 的原因：onnxruntime + opencv + 模型合计 ~160MB，onefile 会让 EXE
     涨到 300MB，而每次启动都要解到 %TEMP%\_MEI（本机删除被劫持到回收站，目录会堆着）。
     改成「外部一个 ocr/ 目录」，用户解压一次即可启用，主程序保持 54MB。
+
+    ⚠️ 不能只认「EXE 旁边」：实测踩过 —— 用户从 `build\verify-single\` 那份副本启动
+    （自检脚本留下的），那份目录里没有 ocr/，识别就直接退回系统 OCR，
+    切出 114 首假歌、歌名全是噪声。所以：记上次成功的位置 + 上溯一层 + 用户目录，
+    三个都找不到才放弃。
     """
     out = []
+    root = _pack_root()
     try:
-        # frozen 时 sys.executable **就是** EXE 的全路径，直接取它的目录；
-        # 以前多套了一层 dirname，结果去找 `回放电台-通用版/ocr`，永远装不上。
+        with open(os.path.join(root, "ocr_path.txt"), encoding="utf-8") as f:
+            for line in f:
+                d = line.strip()
+                if d and d not in out and os.path.isdir(d):
+                    out.append(d)
+    except OSError:
+        pass
+    here = ""
+    try:
         here = os.path.dirname(os.path.abspath(
             sys.executable if getattr(sys, "frozen", False) else __file__))
-        out.append(os.path.join(here, "ocr"))
     except Exception:
         pass
-    appdata = os.environ.get("LOCALAPPDATA")
-    if appdata:
-        out.append(os.path.join(appdata, "ReplayRadio", "ocr"))
+    cands = []
+    if here:
+        cands += [os.path.join(here, "ocr"), os.path.join(os.path.dirname(here), "ocr")]
+    cands += [os.path.join(root, "ocr")]
+    try:
+        cands.append(os.path.join(os.getcwd(), "ocr"))
+    except Exception:
+        pass
+    for d in cands:
+        if d and d not in out and os.path.isdir(d):
+            out.append(d)
     return out
+
+
+def remember_pack(d):
+    """记住这次成功加载的包目录 —— EXE 被挪走/换目录启动也能继续用。"""
+    try:
+        with open(os.path.join(_pack_root(), "ocr_path.txt"), "w", encoding="utf-8") as f:
+            f.write(d)
+    except OSError:
+        pass
+
+
+def pack_found():
+    """轻量判断（不加载模型）：有没有可用的 OCR 包目录。"""
+    for d in _ocr_pack_dirs():
+        if os.path.isdir(os.path.join(d, "rapidocr_onnxruntime")):
+            return True
+    return False
+
+
+def install_pack_from_zip():
+    """EXE 旁边放着「噼里啪啦-OCR增强包.zip」时，自动解到用户目录。
+
+    用户常见做法是只把 zip 和 EXE 放一起 —— 让他再手动解压一次不现实，
+    这里第一次识别时顺手解开（约 78MB，几秒），之后都从用户目录加载。
+    """
+    root = _pack_root()
+    dst = os.path.join(root, "ocr")
+    if os.path.isdir(os.path.join(dst, "rapidocr_onnxruntime")):
+        return dst
+    here = ""
+    try:
+        here = os.path.dirname(os.path.abspath(
+            sys.executable if getattr(sys, "frozen", False) else __file__))
+    except Exception:
+        return ""
+    for name in ("噼里啪啦-OCR增强包.zip", "OCR增强包.zip"):
+        zp = os.path.join(here, name)
+        if not os.path.exists(zp):
+            continue
+        try:
+            import zipfile
+            with zipfile.ZipFile(zp) as z:
+                names = z.namelist()
+                # 包内带 ocr/ 前缀的，解到 ReplayRadio 根目录；不带的解到 ocr/
+                into = root if any(n.replace("\\", "/").startswith("ocr/") for n in names) else dst
+                os.makedirs(into, exist_ok=True)
+                z.extractall(into)
+            print("[songcut] 已从 %s 安装 OCR 增强包到 %s" % (os.path.basename(zp), into))
+            return dst
+        except Exception as e:
+            print("[songcut] 解压 OCR 增强包失败：%s" % e)
+    return ""
 
 
 def _rapid_reader():
@@ -913,9 +1006,22 @@ def _rapid_reader():
     if _RAPID["tried"]:
         return _RAPID["obj"] or None
     _RAPID["tried"] = True
-    for d in _ocr_pack_dirs():
+    dirs = _ocr_pack_dirs()
+    if not dirs:
+        # EXE 旁边只有 zip 也算装过：第一次识别时顺手解开
+        got = install_pack_from_zip()
+        if got:
+            dirs = _ocr_pack_dirs()
+    if not dirs:
+        print("[songcut] 没找到 OCR 增强包：EXE 同目录 ocr\\ 与 %s 都没有"
+              % os.path.join(_pack_root(), "ocr"))
+    used = ""
+    for d in dirs:
         if not (d and os.path.isdir(d)):
             continue
+        if not os.path.isdir(os.path.join(d, "rapidocr_onnxruntime")):
+            continue
+        used = used or d
         if d not in sys.path:
             sys.path.insert(0, d)
         # ⚠️ 外部目录里的 .pyd 找不到同目录的 DLL：Python 3.8+ 不再把扩展模块目录
@@ -932,6 +1038,9 @@ def _rapid_reader():
     try:
         from rapidocr_onnxruntime import RapidOCR
         _RAPID["obj"] = RapidOCR()
+        if used:
+            remember_pack(used)
+            print("[songcut] OCR 增强包：%s" % used)
     except Exception as e:
         print("[songcut] RapidOCR 不可用（未装 OCR 增强包？），退回系统 OCR：%s" % e)
         _RAPID["obj"] = False
@@ -1131,6 +1240,128 @@ def ocr_names(frames_dir, files, songs, step, workdir, hints=None, box=None):
     return out
 
 
+def merge_similar(songs, gap=6.0, ratio=0.70, minlen=6):
+    """把「相邻、歌名几乎一样」的两段并回去。
+
+    为什么需要：歌名是**横向滚动字幕**时，文字走到边界会让整条像素跳一次，
+    差分就把一首歌从中间切开（实测「CREAM LIVE (cover)」被切成两段，
+    两段分别读成龙「REAM LIVE E(cover)」和「CREAM LIVE (cover」）。
+    两段名字这么像，本来就该是一首。
+
+    限制（避免把两首不同的歌并掉）：两边都要有名字、长度 ≥6、
+    相似度 ≥0.70、且中间空隙 ≤6 秒。
+    """
+    import difflib
+    out = []
+    for s in songs:
+        if out:
+            a = out[-1]
+            na = str(a.get("name") or "").strip()
+            nb = str(s.get("name") or "").strip()
+            if (na and nb and len(na) >= minlen and len(nb) >= minlen
+                    and float(s["t0"]) - float(a["t1"]) <= gap
+                    and difflib.SequenceMatcher(None, na, nb).ratio() >= ratio):
+                a["t1"] = max(float(a["t1"]), float(s["t1"]))
+                if len(nb) > len(na):
+                    a["name"] = nb
+                a["conf"] = max(float(a.get("conf") or 0), float(s.get("conf") or 0))
+                continue
+        out.append(s)
+    n_merged = len(songs) - len(out)
+    if n_merged:
+        songs[:] = out
+    return n_merged
+
+
+PLUGIN_FILE = "songcut_fix.py"
+
+
+def plugin_ok(path):
+    """外部插件的可用性检查（只看文件本身，不跑它）。"""
+    return bool(path) and os.path.isfile(path) and os.path.basename(path) == PLUGIN_FILE
+
+
+def find_plugin_python(prefer=""):
+    """找一个能跑插件的解释器。
+
+    打包版是 onefile，`sys.executable` 是 EXE 本身，不能拿来执行 .py；
+    所以插件必须依赖**系统 Python**（插件只用到 stdlib + numpy，3.9+ 都行）。
+    顺序：设置里指定的 → 当前解释器（源码运行时）→ py -3.11 / py -3.12 / python。
+    """
+    cands = []
+    if prefer and os.path.isfile(prefer):
+        cands.append([prefer])
+    if not getattr(sys, "frozen", False):
+        cands.append([sys.executable])
+    cands += [["py", "-3.11"], ["py", "-3.12"], ["py", "-3.10"], ["python"]]
+    for cmd in cands:
+        try:
+            r = subprocess.run(cmd + ["-c", "import numpy; print(1)"],
+                               capture_output=True, timeout=20,
+                               creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                return cmd
+        except Exception:
+            continue
+    return []
+
+
+def run_plugin(path, python_cmd, bvid, cid, recognize=False, timeout=3600, on_phase=None):
+    """跑外部 songcut_fix.py，读它落盘的 JSON。
+
+    接口契约（插件 PROJECT.md 里写明、实测确认）：
+      · 命令行：`--bvid --cid --no-ocr --out <json>`；`--recognize [--separate-vocals]` 开识别
+      · 输出：`{songs:[{t0,t1,name,conf,src,...}], segments, errors, recog_status, elapsed}`
+      · 失败也会落一份 `{fatal, errors, songs:[]}`，退出码非 0
+    只用它的「定位 + 命名」结果；剪辑/人声导出留在插件那边，不进本流程。
+    """
+    if not plugin_ok(path):
+        raise RuntimeError("插件不存在：%s" % (path or "(空)"))
+    if not python_cmd:
+        raise RuntimeError("没找到能跑插件的 Python（需要 3.9+ 且装了 numpy）")
+    out = os.path.join(os.path.dirname(os.path.abspath(path)),
+                       "songcut_fix_%s_%s_app.json" % (bvid, cid))
+    cmd = list(python_cmd) + [path, "--bvid", bvid, "--cid", str(cid),
+                              "--no-ocr", "--out", out]
+    if recognize:
+        cmd += ["--recognize", "--separate-vocals"]
+    if on_phase:
+        on_phase("外部插件：拉音频 + 定位" + ("（含识别）" if recognize else ""))
+    r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(path)),
+                       capture_output=True, timeout=timeout,
+                       creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+    js = None
+    for p in (out,):
+        try:
+            with open(p, encoding="utf-8") as f:
+                js = json.load(f)
+            break
+        except (OSError, ValueError):
+            js = None
+    if js is None:
+        tail = (r.stderr or b"")[-400:].decode("utf-8", "replace")
+        raise RuntimeError("插件没产出 JSON（退出码 %s）：%s" % (r.returncode, tail.strip()[:200]))
+    if js.get("fatal"):
+        raise RuntimeError("插件失败：%s" % str(js["fatal"])[:200])
+    songs = []
+    for s in (js.get("songs") or []):
+        try:
+            t0, t1 = float(s.get("t0")), float(s.get("t1"))
+        except (TypeError, ValueError):
+            continue
+        if t1 - t0 < 5:
+            continue
+        songs.append({"t0": t0, "t1": t1,
+                      "name": str(s.get("name") or "").strip()[:60],
+                      "conf": float(s.get("conf") or 0.6),
+                      "src": "plugin"})
+    songs.sort(key=lambda x: x["t0"])
+    return songs, {"elapsed": js.get("elapsed") or 0,
+                   "recog": str(js.get("recog_status") or ""),
+                   "coverage": js.get("coverage"),
+                   "errors": js.get("errors") or []}
+
+
 def _why_empty(tail):
     """抽帧为空时，按 ffmpeg 的报错说人话（原来是“可能是直播中/无权限/网络失败”）。"""
     t = (tail or "").lower()
@@ -1149,15 +1380,17 @@ def _why_empty(tail):
 
 
 def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
-        hints=None, cache_dir="", cookie=""):
+        hints=None, cache_dir="", cookie="", engine="ocr", plugin="",
+        plugin_py=""):
     """完整流水线。progress(phase, ratio) 可选回调，供接口报进度。
 
-    顺序（v1.9.57 起）：
-      ① 取地址（720P，失败退 360P）
-      ② **探针找歌名条**（3 组 × 2 帧整帧 OCR）—— 主播各有各的画法，写死区域必错
-      ③ 按这个条带抽帧 + 转音频（一趟解码同时产出）
-      ④ 条带上做差分 → 切歌段；音频再做一次校验
-      ⑤ 用同一条带的高清帧读歌名（多帧投票 + 历史歌名纠错）
+    engine（v1.9.59 起可切换「歌名识别来源」）：
+      · `ocr`    —— 内置链路：画面探针定位歌名条 → 条带差分切段 → 本地 OCR 读名（默认）
+      · `audio`  —— 外部插件用**音频特征**定位（RMS + bass 双 Otsu），再由画面 OCR 读名。
+                     边界比画面差分稳（不依赖歌名浮层），名字仍来自画面。
+      · `plugin` —— 全交给外部插件：定位 + 它自己的识别链（Shazam / 腾讯哼唱 / ACRCloud）。
+                     需要插件环境完整；只取它的 songs，不抽我们的帧。
+    plugin/plugin_py：插件脚本路径与解释器（engine≠ocr 时必填）。
 
     deep（高强度识别）：抽帧更密、切点阈值更积极、最短时长下限降到 45 秒。
     cache_dir：帧缓存根目录（打包版由 serve.py 指到 %LOCALAPPDATA%，否则一次运行就丢）。
@@ -1172,6 +1405,7 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
             except Exception:
                 pass
 
+    engine = engine if engine in ("ocr", "audio", "plugin") else "ocr"
     ff = find_ffmpeg("")
     if not ff:
         raise RuntimeError("本机没找到 ffmpeg，无法抽帧")
@@ -1187,13 +1421,44 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
         workdir = os.path.join(ROOT, "tools", ".songcut", str(cid))
         os.makedirs(workdir, exist_ok=True)
 
+    # ── engine=plugin：完全不看画面，插件给什么就是什么 ────────────────────
+    if engine == "plugin":
+        py = find_plugin_python(plugin_py)
+        songs, meta = run_plugin(plugin, py, bvid, cid, recognize=True,
+                                 on_phase=lambda ph: say(ph, 0.35))
+        say("完成", 1.0)
+        return {
+            "bvid": bvid, "cid": cid, "step": step, "qn": 0, "deep": bool(deep),
+            "engine": "plugin", "plugin": meta,
+            "box": None, "dur": round(dur, 1), "frames": 0, "peaks": 0,
+            "thr": 0, "hasSongline": False, "lineWidthSd": 0, "rowClasses": [],
+            "named": sum(1 for s in songs if s.get("name")), "voiced": 0,
+            "hasAudio": True, "ocr": bool(_RAPID.get("obj")),
+            "songs": songs, "elapsed": round(time.time() - t_start, 1),
+        }
+
+    # ── engine=audio：先让插件定边界，再抽帧读名 ─────────────────────────
+    pre_songs, plugin_meta = None, {}
+    if engine == "audio":
+        try:
+            py = find_plugin_python(plugin_py)
+            pre_songs, plugin_meta = run_plugin(plugin, py, bvid, cid,
+                                                recognize=False,
+                                                on_phase=lambda ph: say(ph, 0.20))
+            if not pre_songs:
+                pre_songs = None
+        except Exception as e:
+            # 插件不可用不该把整次识别拖死：退回画面差分，并在结果里写明为什么
+            print("[songcut] 外部插件不可用，退回画面差分：%s" % e)
+            plugin_meta = {"error": str(e)[:200]}
+
     box = None
     if region and region in REGIONS:
         # 调试/兜底：用老区域，跳过探针
         box = dict(FALLBACK_BOX)
         box["blanks"], box["src"], box["texts"] = [], "region:" + region, []
     if box is None:
-        say("定位歌名条（抽查画面文字）", 0.04)
+        say("定位歌名条（抽查画面文字）", 0.04 if not pre_songs else 0.45)
         try:
             box = probe_title_box(ff, url, dur, workdir)
         except Exception:
@@ -1201,10 +1466,12 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
         if box is None:
             box = dict(FALLBACK_BOX)
 
-    say("抽帧 + 音频（顺序解码）", 0.10)
-    files, ferr, pcm, fdir = grab_frames(ff, url, workdir, step, box, dur=dur,
-                                         on_progress=lambda p: say("抽帧 %d%%" % int(p * 100),
-                                                                   0.10 + 0.45 * p))
+    say("抽帧 + 音频（顺序解码）", 0.10 if not pre_songs else 0.50)
+    base_p = 0.10 if not pre_songs else 0.50
+    files, ferr, pcm, fdir = grab_frames(
+        ff, url, workdir, step, box, dur=dur,
+        on_progress=lambda p: say("抽帧 %d%%" % int(p * 100),
+                                  base_p + (0.45 if not pre_songs else 0.30) * p))
     if not files:
         raise RuntimeError(_why_empty(ferr))
     say("读取帧", 0.55)
@@ -1215,17 +1482,23 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
     peaks = find_peaks(diffs)
     say("判定歌名区间", 0.75)
     total_dur = dur or (len(frames) + 1) * step
-    songs, thr, _scores, (has_songline, hv_sd), cls_stats = segment_songs(
-        frames, diffs, step, min_len=45 if deep else 60,
-        sens=1.05 if deep else 1.15)
+    if pre_songs:
+        # 边界由插件给，这里只保留落在视频时长内的
+        songs = [s for s in pre_songs if 0 <= s["t0"] < total_dur]
+        thr, has_songline, hv_sd, cls_stats = 0.0, True, 0.0, []
+    else:
+        songs, thr, _scores, (has_songline, hv_sd), cls_stats = segment_songs(
+            frames, diffs, step, min_len=45 if deep else 60,
+            sens=1.05 if deep else 1.15)
     say("音频校验（有没有人在唱）", 0.80)
     levels = []
-    try:
-        levels = audio_levels(pcm, step)
-        audio_check(songs, levels, step)
-        audio_split(songs, levels, step)
-    except Exception:
-        pass
+    if not pre_songs:
+        try:
+            levels = audio_levels(pcm, step)
+            audio_check(songs, levels, step)
+            audio_split(songs, levels, step)
+        except Exception:
+            pass
     say("识别歌名（本地 OCR）", 0.84)
     names = [""] * len(songs)
     try:
@@ -1236,16 +1509,23 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
         if nm:
             s["name"] = nm
             s["conf"] = round(min(1.0, float(s.get("conf") or 0.0) + 0.15), 2)
+    # 名字出来之后再并「同一首歌被滚屏切断」的相邻段（见 merge_similar）
+    try:
+        merge_similar(songs)
+    except Exception:
+        pass
     say("完成", 1.0)
     return {
         "bvid": bvid, "cid": cid, "step": step, "qn": qn, "deep": bool(deep),
+        "engine": engine, "plugin": plugin_meta,
         "box": {k: box.get(k) for k in ("x0", "y0", "x1", "y1", "src", "texts")},
         "dur": round(total_dur, 1), "frames": len(frames), "peaks": len(peaks),
         "thr": round(thr, 2), "hasSongline": has_songline, "lineWidthSd": hv_sd,
         "rowClasses": cls_stats[:6], "named": sum(1 for s in songs if s.get("name")),
         "voiced": sum(1 for s in songs if (s.get("audio") is not None
                                           and float(s.get("audio") or 0) < 0.5)),
-        "hasAudio": bool(levels),
+        "hasAudio": bool(levels) or bool(pre_songs),
+        "ocr": bool(_RAPID.get("obj")),
         "songs": songs,
         "elapsed": round(time.time() - t_start, 1),
     }

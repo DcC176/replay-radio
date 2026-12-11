@@ -319,6 +319,42 @@ def main():
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.terminate()
+        restore_protocol()
+
+
+def restore_protocol():
+    """把 replayradio:// 指回**发布目录**那份 EXE。
+
+    ⚠️ 实测踩过：沙箱副本（build/verify-single/）一启动就会把协议处理器
+    改到它自己身上，而那个目录里没有 ocr/ 增强包。用户如果通过快捷方式
+    （协议）启动，拿到的是沙箱副本 → 识别退回系统 OCR → 114 首假歌、歌名全废。
+    所以自检结束必须把协议改回真正的发布产物。
+    """
+    if not os.path.exists(EXE):
+        return
+    try:
+        p = subprocess.Popen([EXE, "--no-browser"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        return
+    try:
+        for _ in range(120):
+            try:
+                urllib.request.urlopen(BASE + "api/ping", timeout=2).read()
+                break
+            except Exception:
+                time.sleep(0.5)
+        print("OK   已把 replayradio:// 指回发布目录的 EXE")
+    finally:
+        try:
+            urllib.request.urlopen(BASE + "api/quit", timeout=5).read()
+        except Exception:
+            pass
+        time.sleep(2)
+        try:
+            p.wait(timeout=8)
+        except Exception:
+            p.terminate()
 
 
 if __name__ == "__main__":

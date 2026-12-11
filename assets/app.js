@@ -5085,6 +5085,10 @@
         pvToast('因不可抗力，DD板块可能暂时（永久）离开了我们');
       }, 260);
     }
+    if (name === 'settings' && !engineLoaded) {
+      engineLoaded = true;
+      loadEngines();
+    }
     closeLampPanel();          // 切页时浮层不要悬在半空（它挂在 header 外，不会随内容消失）
     if (typeof emojiClose === 'function') emojiClose();
     var prev = state.view;
@@ -5360,6 +5364,12 @@
   }
 
   function syncSetRows() {
+    // 识别来源要在这里兜一次：syncSetRows 是「el 填充完之后」最早被调用的一批，
+    // 而 bind 阶段调 loadEngines() 时 el.scEngine 还不存在（实测下拉停在默认值）。
+    if (!engineLoaded && el.scEngine) {
+      engineLoaded = true;
+      loadEngines();
+    }
     if (!el.setPanel) return;
     setRowState('mirror', !!state.mirror);
     setRowState('loop', state.loop === 'one');
@@ -6536,8 +6546,11 @@
               + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
               + (voiced ? '，另有 ' + voiced + ' 首音频偏静、可能不是歌' : '')
               + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。'
-              + (weak ? '⚠️ 没定位到「歌名条」（多半是没装 OCR 增强包），'
-                      + '这次退回固定区域，分段可能偏多或偏少。' : '')
+              + (d.engine && d.engine !== 'ocr'
+                  ? '来源：' + (d.engine === 'plugin' ? '外部插件' : '插件定位 + 画面 OCR') + '。'
+                  : '')
+              + (weak ? '⚠️ 没定位到「歌名条」：没装 OCR 增强包时只能退回固定区域，'
+                      + '分段会偏多、歌名基本读不出来。装好包再跑一次。' : '')
               + '可改起止时间与歌名，再点「应用到本场」。';
           }
         } else {
@@ -6629,6 +6642,74 @@
     }).catch(function (e) { pvToast('写入失败：' + e); });
   }
 
+  /* ---------------------------------------------------------- 歌名识别来源
+     三档：内置画面 OCR（默认）/ 插件定位 + 画面 OCR 命名 / 全交给插件。
+     选择存在本机（%LOCALAPPDATA%\ReplayRadio\songcut_engine.json），
+     由后端在起任务时读取 —— 前端不把选择塞进每次请求，避免两处配置打架。 */
+  var scEngines = null;
+  var engineLoaded = false;
+
+  function scEngineText() {
+    if (!scEngines) return '';
+    var one = (scEngines.engines || []).filter(function (x) {
+      return x.id === scEngines.engine;
+    })[0];
+    var tail = scEngines.engine === 'ocr' ? ''
+      : (scEngines.pluginOk ? '（插件已就绪' + (scEngines.pythonOk ? '' : '，但没找到能跑它的 Python') + '）'
+                            : '（插件路径无效）');
+    return (one ? one.name : scEngines.engine) + tail;
+  }
+
+  function syncEngineUI(d) {
+    scEngines = d || scEngines;
+    if (!scEngines) return;
+    if (el.scEngine && el.scEngine.value !== scEngines.engine) el.scEngine.value = scEngines.engine;
+    if (el.scPlugin && document.activeElement !== el.scPlugin) {
+      el.scPlugin.value = scEngines.plugin || '';
+    }
+    if (el.scPluginList) {
+      el.scPluginList.innerHTML = (scEngines.options || []).map(function (p) {
+        return '<option value="' + esc(p) + '"></option>';
+      }).join('');
+    }
+    if (el.scEngineNote) {
+      var warn = scEngines.engine !== 'ocr' && !scEngines.pluginOk;
+      el.scEngineNote.textContent = '当前：' + scEngineText()
+        + (warn ? '。插件不可用 —— 识别会退回内置画面 OCR。' : '。');
+    }
+  }
+
+  function loadEngines() {
+    if (!el.scEngine) return;
+    fetch('/api/songcut/engines').then(function (r) { return r.json(); })
+      .then(syncEngineUI)
+      .catch(function () { /* 后端没起来时不打扰 */ });
+  }
+
+  function saveEngine() {
+    if (!el.scEngine) return;
+    var eng = el.scEngine.value;
+    var path = (el.scPlugin && el.scPlugin.value || '').trim();
+    // 选了插件模式但路径还空着：先用扫描到的第一个（用户多半就是它），
+    // 否则后端会以「没指定路径」拒绝，看着像点了没反应。
+    if (eng !== 'ocr' && !path && scEngines && (scEngines.options || []).length) {
+      path = scEngines.options[0];
+      if (el.scPlugin) el.scPlugin.value = path;
+    }
+    var body = { engine: eng, plugin: path };
+    fetch('/api/songcut/engine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+    }).then(function (x) {
+      if (!x.ok) { pvToast('保存失败：' + ((x.d && x.d.error) || '未知')); return; }
+      pvToast('识别来源已保存：' + (el.scEngine.options[el.scEngine.selectedIndex] || {}).text);
+      loadEngines();
+    }).catch(function (e) { pvToast('保存失败：' + e); });
+  }
+
   function openSongcut(auto) {
     var seg = currentSeg();
     if (!seg) { pvToast('还没有正在播放的场次'); return; }
@@ -6656,9 +6737,16 @@
           scRender(d.saved);
           if (el.scNote) el.scNote.textContent = '已载入上次保存的 ' + d.saved.length + ' 首，可以直接改。';
         } else if (el.scNote) {
-          el.scNote.textContent = '这一场还没识别过。点「开始识别」，后台跑（1 小时内的场次约 3~5 分钟，长场更久）。';
+          /* 没有 OCR 增强包时**不要自动开跑**：探针定位不了歌名条，会退回固定区域，
+             跑十几分钟得到一堆「1 分钟一首」的假分段（实测 114 段、歌名全是噪声）。
+             先让用户把包装上，比跑完再解释划算。 */
+          var noPack = d.ocrPack === false;
+          el.scNote.textContent = noPack
+            ? '⚠️ 没找到 OCR 增强包（EXE 同目录的 ocr 文件夹，或把「噼里啪啦-OCR增强包.zip」'
+              + '放在 EXE 旁边后重开）。现在跑只能退回固定区域，歌名基本读不出来。'
+            : '这一场还没识别过。点「开始识别」，后台跑（1 小时内的场次约 3~5 分钟，长场更久）。';
           // 首页那个「自动歌切」入口是一键直达：没有旧结果就直接开始，少点一次
-          if (auto) scStart();
+          if (auto && !noPack) scStart();
         }
       })
       .catch(function () {
@@ -8405,6 +8493,11 @@
 
     /* 自动歌切：入口在设置页，面板在播放器下方。识别全部走后端。 */
     if (el.btnOpenSongcut) el.btnOpenSongcut.addEventListener('click', openSongcut);
+    if (el.scEngine) el.scEngine.addEventListener('change', saveEngine);
+    if (el.scPlugin) el.scPlugin.addEventListener('change', saveEngine);
+    // ⚠️ 不能在这里直接 loadEngines()：这一段在 el 还没填充之前执行，
+    //    el.scEngine 是 undefined，函数会静默返回（实测下拉停在默认值、路径框空白）。
+    //    改到「设置页第一次打开」时再拉。
     // 首页入口：一键直达。openSongcut(true) 在没有旧结果时直接开始识别。
     if (el.btnAutoSongcut) el.btnAutoSongcut.addEventListener('click', function () {
       openSongcut(true);
@@ -10845,6 +10938,10 @@
       btnOpenChapters: document.getElementById('btn-open-chapters'),
       btnOpenMark: document.getElementById('btn-open-mark'),
       btnOpenSongcut: document.getElementById('btn-open-songcut'),
+      scEngine: document.getElementById('sc-engine'),
+      scPlugin: document.getElementById('sc-plugin'),
+      scEngineNote: document.getElementById('sc-engine-note'),
+      scPluginList: document.getElementById('sc-plugin-list'),
       btnAutoSongcut: document.getElementById('btn-auto-songcut'),
       btnStripSongcut: document.getElementById('btn-strip-songcut'),
       songcutPanel: document.getElementById('songcut-panel'),

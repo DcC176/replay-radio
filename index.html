@@ -1436,6 +1436,22 @@ window.__BOOT_T0 = Date.now();
           Now Playing 卡片都可能），再切出每首歌的起止并读出歌名。
           结果可以在面板里改时间/改歌名，点「应用到本场」会同时生成左侧「本场分段」。
           <b>开关在播放器的「设置」（齿轮）里</b>：打开后只播这些歌曲段落。</p>
+        <!-- 歌名识别来源（v1.9.59）：内置画面 OCR，或外部 songcut_fix.py 插件。
+             选择存到本机（songcut_engine.json），下次识别直接用，不用重启。 -->
+        <label class="seg-auto" style="margin-top:10px">歌名识别来源
+          <select id="sc-engine" class="sc-sel">
+            <option value="ocr">内置画面 OCR（默认）</option>
+            <option value="audio">插件定位 + 画面 OCR 命名</option>
+            <option value="plugin">外部插件（音频定位 + 插件识别）</option>
+          </select>
+        </label>
+        <label class="seg-auto" style="margin-top:8px">插件路径
+          <input id="sc-plugin" class="sc-path" list="sc-plugin-list"
+                 placeholder="…\songcut_fix_v4_full\songcut_fix.py">
+          <datalist id="sc-plugin-list"></datalist>
+        </label>
+        <p class="live-note" id="sc-engine-note">选外部插件时，用它来定位歌名段落
+          （音频 RMS + 低频能量），歌名是否由插件给取决于上面选的模式。</p>
         <p class="live-note">在播放器上直接标出「唱歌 / 聊天 / 视频」的起止点。
           两个面板都显示在播放器上，点了会先切回录播页再打开。</p>
       </div>

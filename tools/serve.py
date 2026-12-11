@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.57"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.59"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2845,6 +2845,121 @@ SONG_JOB = {"running": False, "cid": "", "bvid": "", "station": "", "phase": "",
 SONG_STEP_DEFAULT = 5.0
 SONG_MAX_SEC = 4 * 3600          # 单场超过 4 小时不跑（一跑就是半小时，且多为多人联动）
 
+# 歌名识别来源（用户可选）：ocr = 内置画面 OCR；audio = 外部插件定位 + 画面 OCR 命名；
+# plugin = 全交给外部插件（音频定位 + 插件自己的识别链）。
+SONG_ENGINE_FILE = os.path.join(APPDIR, "songcut_engine.json")
+SONG_ENGINES = ("ocr", "audio", "plugin")
+PLUGIN_FILE = "songcut_fix.py"
+
+
+def song_engine_get():
+    d = {"engine": "ocr", "plugin": "", "python": ""}
+    try:
+        with open(SONG_ENGINE_FILE, encoding="utf-8") as f:
+            got = json.load(f) or {}
+        if isinstance(got, dict):
+            d.update({k: got.get(k, d[k]) for k in d})
+    except (OSError, ValueError):
+        pass
+    if d.get("engine") not in SONG_ENGINES:
+        d["engine"] = "ocr"
+    d["plugin"] = str(d.get("plugin") or "")
+    d["python"] = str(d.get("python") or "")
+    return d
+
+
+def song_plugin_scan():
+    """在常见位置找 songcut_fix.py，给前端当「模型选项」用。
+
+    扫 EXE 同目录、工程根、用户目录，最多下探两层（插件包通常解在
+    `发布/songcut_fix_v4_full/songcut_fix.py` 这种位置）。
+    ⚠️ 必须挡住 `build*/`、`.git` 之类的目录：工程根下光 PyInstaller 的
+    `build_2026xxxx_xxxxxx/` 就有几十个，按字典序排前面会把真正的 `发布/`
+    挤出扫描窗口（实测 `[:60]` 截断后一个都找不到）。
+    """
+    SKIP = {"build", "build2", ".git", ".tmp", "android", "node_modules",
+            "__pycache__", "data", "assets", "tools", "ocr", "dist"}
+    found = []
+    bases = []
+    try:
+        bases.append(os.path.dirname(os.path.abspath(sys.executable)))
+    except Exception:
+        pass
+    bases.append(ROOT)          # 源码运行时 EXE 目录是解释器目录，这里才是工程根
+    bases.append(APPDIR)
+    visited = 0
+    for base in bases:
+        if not base or not os.path.isdir(base):
+            continue
+        pending = [(base, 0)]
+        while pending and visited < 160 and len(found) < 8:
+            cur, depth = pending.pop(0)
+            visited += 1
+            p = os.path.join(cur, PLUGIN_FILE)
+            if os.path.isfile(p) and p not in found:
+                found.append(p)
+            if depth >= 2:
+                continue
+            try:
+                for name in sorted(os.listdir(cur)):
+                    if name.startswith(".") or name in SKIP or name.startswith("build"):
+                        continue
+                    sub = os.path.join(cur, name)
+                    if os.path.isdir(sub):
+                        pending.append((sub, depth + 1))
+            except OSError:
+                pass
+    return found[:8]
+
+
+def api_songcut_engines(query):
+    """GET /api/songcut/engines —— 当前选择 + 可选项（扫描到的插件路径）。"""
+    d = song_engine_get()
+    found = song_plugin_scan()
+    if not d.get("plugin") and found:
+        d["plugin"] = found[0]          # 只是建议值，不落盘
+    try:
+        from songcut import plugin_ok, find_plugin_python
+        py = find_plugin_python(d.get("python") or "")
+    except Exception:
+        plugin_ok = lambda p: False     # noqa: E731
+        py = []
+    return 200, {"engine": d["engine"], "plugin": d["plugin"], "python": d["python"],
+                 "options": found, "pluginOk": bool(plugin_ok(d["plugin"])),
+                 "pythonOk": bool(py), "pythonCmd": " ".join(py) if py else "",
+                 "engines": [
+                     {"id": "ocr", "name": "内置画面 OCR（默认）",
+                      "note": "读画面上的歌名条；不联网、不装额外依赖"},
+                     {"id": "audio", "name": "插件定位 + 画面 OCR 命名",
+                      "note": "用外部插件的音频特征定边界，歌名仍由画面 OCR 读"},
+                     {"id": "plugin", "name": "外部插件（音频定位 + 插件识别）",
+                      "note": "全交给 songcut_fix.py，歌名来自 Shazam/腾讯哼唱/ACRCloud"},
+                 ]}
+
+
+def api_songcut_engine_set(obj):
+    """POST /api/songcut/engine {engine, plugin?, python?} —— 保存选择。"""
+    d = song_engine_get()
+    eng = str(obj.get("engine") or d["engine"])
+    if eng not in SONG_ENGINES:
+        return 400, {"error": "engine 只能是 %s" % " / ".join(SONG_ENGINES)}
+    plugin = str(obj.get("plugin", d.get("plugin")) or "").strip().strip('"')
+    python = str(obj.get("python", d.get("python")) or "").strip().strip('"')
+    if plugin:
+        if not os.path.isfile(plugin):
+            return 400, {"error": "插件路径不存在：%s" % plugin}
+        if os.path.basename(plugin) != PLUGIN_FILE:
+            return 400, {"error": "插件文件名必须是 %s" % PLUGIN_FILE}
+    if eng in ("audio", "plugin") and not plugin:
+        return 400, {"error": "选了外部插件，但没指定 songcut_fix.py 的路径"}
+    d.update(engine=eng, plugin=plugin, python=python)
+    try:
+        with open(SONG_ENGINE_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        return 500, {"error": "保存失败：%s" % e}
+    return 200, {"ok": True, **d}
+
 
 def _song_js_path(sid):
     st = find_station(str(sid or ""))
@@ -2906,9 +3021,12 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
         #   · 有 sessdata 才能拿 720P（360P 的歌名行只有 8~12px，OCR 读不准）
         #   · 帧缓存必须放 APPDIR：打包版 __file__ 在 %TEMP%\_MEI 里，放那儿每次启动都丢，
         #     等于每次重跑都白抽一遍帧（2 小时的场次要多花好几分钟）
+        cfg = song_engine_get()
         r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep, hints=hints,
                         cache_dir=os.path.join(APPDIR, "tools", ".songcut"),
-                        cookie=sessdata())
+                        cookie=sessdata(), engine=cfg.get("engine") or "ocr",
+                        plugin=cfg.get("plugin") or "",
+                        plugin_py=cfg.get("python") or "")
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="完成", progress=1.0,
                             songs=r.get("songs") or [], frames=r.get("frames") or 0,
@@ -2916,7 +3034,9 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
                             hasSongline=bool(r.get("hasSongline")),
                             named=r.get("named") or 0,
                             voiced=r.get("voiced") or 0,
+                            ocr=bool(r.get("ocr")),
                             box=r.get("box") or {},
+                            pluginMeta=r.get("plugin") or {},
                             qn=r.get("qn") or 0,
                             elapsed=r.get("elapsed") or 0)
     except Exception as e:
@@ -2965,7 +3085,8 @@ def api_songcut_start(obj):
         SONG_JOB = {"running": True, "cid": cid, "bvid": bvid, "station": sid,
                     "phase": "排队", "progress": 0.0, "songs": [], "frames": 0,
                     "peaks": 0, "hasSongline": False, "named": 0, "error": "",
-                    "box": {}, "qn": 0, "started": time.time(), "elapsed": 0.0}
+                    "box": {}, "qn": 0, "started": time.time(), "elapsed": 0.0,
+                    "engine": song_engine_get().get("engine") or "ocr"}
     threading.Thread(target=_songcut_worker, args=(bvid, cid, step, region, dur, deep),
                      daemon=True).start()
     return 200, {"ok": True, "cid": cid, "step": step, "deep": deep}
@@ -2979,6 +3100,14 @@ def api_songcut_status(query):
         d = dict(SONG_JOB)
         d["songs"] = list(SONG_JOB.get("songs") or [])
     d["ffmpeg"] = seg_ffmpeg() != ""
+    # OCR 增强包在不在（只查目录，不加载模型）——前端据此决定要不要开跑。
+    # 没有包时探针无法定位歌名条，只能退回固定区域：切出来的分段和歌名基本不可用，
+    # 与其白跑十几分钟，不如先把「装包」这件事说清楚。
+    try:
+        from songcut import pack_found
+        d["ocrPack"] = pack_found()
+    except Exception:
+        d["ocrPack"] = False
     d["saved"] = []
     if not d["running"] and cid.isdigit():
         try:
@@ -12008,6 +12137,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if parsed.path == "/api/songcut/engines":
+            return self._json(*api_songcut_engines(q))
         if parsed.path == "/api/songcut/status":
             return self._json(*api_songcut_status(q))
         if parsed.path == "/api/recorder/state":
@@ -12252,6 +12383,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_clip_start(obj))
         if parsed.path == "/api/songcut/start":
             return self._json(*api_songcut_start(obj))
+        if parsed.path == "/api/songcut/engine":
+            return self._json(*api_songcut_engine_set(obj))
         if parsed.path == "/api/songcut/apply":
             return self._json(*api_songcut_apply(obj))
         if parsed.path == "/api/recorder/add":
