@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.59"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.60"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2845,10 +2845,11 @@ SONG_JOB = {"running": False, "cid": "", "bvid": "", "station": "", "phase": "",
 SONG_STEP_DEFAULT = 5.0
 SONG_MAX_SEC = 4 * 3600          # 单场超过 4 小时不跑（一跑就是半小时，且多为多人联动）
 
-# 歌名识别来源（用户可选）：ocr = 内置画面 OCR；audio = 外部插件定位 + 画面 OCR 命名；
+# 歌名识别来源（用户可选，只有两档）：ocr = 默认内置画面 OCR；
 # plugin = 全交给外部插件（音频定位 + 插件自己的识别链）。
+# v1.9.59 的第三档 audio 已并入 plugin（songcut.run 仍接受它，仅供库层调试）。
 SONG_ENGINE_FILE = os.path.join(APPDIR, "songcut_engine.json")
-SONG_ENGINES = ("ocr", "audio", "plugin")
+SONG_ENGINES = ("ocr", "plugin")
 PLUGIN_FILE = "songcut_fix.py"
 
 
@@ -2861,6 +2862,11 @@ def song_engine_get():
             d.update({k: got.get(k, d[k]) for k in d})
     except (OSError, ValueError):
         pass
+    # v1.9.59 的第三档「插件定位 + 画面 OCR 命名」（audio）已并入「插件」：
+    # 界面上只留两档，旧配置读出来必须归一，否则下拉没有这个 option 会静默停在第一项，
+    # 而状态行仍按 audio 渲染 —— 就是「显示内置 OCR、却写着外部插件」的那种错位。
+    if d.get("engine") == "audio":
+        d["engine"] = "plugin"
     if d.get("engine") not in SONG_ENGINES:
         d["engine"] = "ocr"
     d["plugin"] = str(d.get("plugin") or "")
@@ -2912,6 +2918,24 @@ def song_plugin_scan():
     return found[:8]
 
 
+def song_plugin_in_dir(folder):
+    """用户选文件夹时，在里面找 songcut_fix.py：本层优先，再下探一层子目录。"""
+    base = os.path.abspath(str(folder or "").strip())
+    if not base or not os.path.isdir(base):
+        return ""
+    direct = os.path.join(base, PLUGIN_FILE)
+    if os.path.isfile(direct):
+        return direct
+    try:
+        for name in sorted(os.listdir(base)):
+            sub = os.path.join(base, name)
+            if os.path.isdir(sub) and os.path.isfile(os.path.join(sub, PLUGIN_FILE)):
+                return os.path.join(sub, PLUGIN_FILE)
+    except OSError:
+        pass
+    return ""
+
+
 def api_songcut_engines(query):
     """GET /api/songcut/engines —— 当前选择 + 可选项（扫描到的插件路径）。"""
     d = song_engine_get()
@@ -2928,30 +2952,46 @@ def api_songcut_engines(query):
                  "options": found, "pluginOk": bool(plugin_ok(d["plugin"])),
                  "pythonOk": bool(py), "pythonCmd": " ".join(py) if py else "",
                  "engines": [
-                     {"id": "ocr", "name": "内置画面 OCR（默认）",
+                     {"id": "ocr", "name": "默认内置 OCR",
                       "note": "读画面上的歌名条；不联网、不装额外依赖"},
-                     {"id": "audio", "name": "插件定位 + 画面 OCR 命名",
-                      "note": "用外部插件的音频特征定边界，歌名仍由画面 OCR 读"},
-                     {"id": "plugin", "name": "外部插件（音频定位 + 插件识别）",
-                      "note": "全交给 songcut_fix.py，歌名来自 Shazam/腾讯哼唱/ACRCloud"},
+                     {"id": "plugin", "name": "插件",
+                      "note": "定位与歌名都交给 songcut_fix.py（Shazam/腾讯哼唱/ACRCloud）"},
                  ]}
 
 
 def api_songcut_engine_set(obj):
-    """POST /api/songcut/engine {engine, plugin?, python?} —— 保存选择。"""
+    """POST /api/songcut/engine {engine, plugin?, python?} —— 保存选择。
+
+    两档：ocr / plugin。切到 ocr 时**不校验也不清空**已存的插件路径：
+    插件目录被移走后仍然要能切回内置 OCR（以前会拿失效路径去校验，直接把切换卡死），
+    而下次切回插件也不用重新选路径。
+    """
     d = song_engine_get()
     eng = str(obj.get("engine") or d["engine"])
     if eng not in SONG_ENGINES:
         return 400, {"error": "engine 只能是 %s" % " / ".join(SONG_ENGINES)}
-    plugin = str(obj.get("plugin", d.get("plugin")) or "").strip().strip('"')
+
+    raw = obj.get("plugin", d.get("plugin"))
+    if raw is not None and not isinstance(raw, str):
+        # 前端曾经把 DOM 事件当路径发上来（{'isTrusted': True}），这里给出明确判据
+        return 400, {"error": "plugin 必须是路径字符串"}
+    plugin = (raw or "").strip().strip('"')
     python = str(obj.get("python", d.get("python")) or "").strip().strip('"')
-    if plugin:
+
+    if eng == "plugin":
+        if not plugin:
+            return 400, {"error": "选了插件，但没指定 %s 的路径" % PLUGIN_FILE}
+        # 选文件夹也能存：当场解析出里面的 songcut_fix.py，落盘仍是文件路径
+        if os.path.isdir(plugin):
+            plugin = song_plugin_in_dir(plugin)
+            if not plugin:
+                return 400, {"error": "这个文件夹里没找到 %s（只看本层和一层子目录）" % PLUGIN_FILE}
         if not os.path.isfile(plugin):
             return 400, {"error": "插件路径不存在：%s" % plugin}
         if os.path.basename(plugin) != PLUGIN_FILE:
             return 400, {"error": "插件文件名必须是 %s" % PLUGIN_FILE}
-    if eng in ("audio", "plugin") and not plugin:
-        return 400, {"error": "选了外部插件，但没指定 songcut_fix.py 的路径"}
+    else:
+        plugin = d.get("plugin") or ""
     d.update(engine=eng, plugin=plugin, python=python)
     try:
         with open(SONG_ENGINE_FILE, "w", encoding="utf-8") as f:

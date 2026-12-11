@@ -6546,9 +6546,7 @@
               + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
               + (voiced ? '，另有 ' + voiced + ' 首音频偏静、可能不是歌' : '')
               + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。'
-              + (d.engine && d.engine !== 'ocr'
-                  ? '来源：' + (d.engine === 'plugin' ? '外部插件' : '插件定位 + 画面 OCR') + '。'
-                  : '')
+              + (d.engine === 'plugin' ? '来源：插件。' : '')
               + (weak ? '⚠️ 没定位到「歌名条」：没装 OCR 增强包时只能退回固定区域，'
                       + '分段会偏多、歌名基本读不出来。装好包再跑一次。' : '')
               + '可改起止时间与歌名，再点「应用到本场」。';
@@ -6643,27 +6641,44 @@
   }
 
   /* ---------------------------------------------------------- 歌名识别来源
-     三档：内置画面 OCR（默认）/ 插件定位 + 画面 OCR 命名 / 全交给插件。
-     选择存在本机（%LOCALAPPDATA%\ReplayRadio\songcut_engine.json），
-     由后端在起任务时读取 —— 前端不把选择塞进每次请求，避免两处配置打架。 */
+     两档：默认内置 OCR（读画面歌名条）/ 插件（songcut_fix.py 定边界并给歌名）。
+     选择存本机（%LOCALAPPDATA%\ReplayRadio\songcut_engine.json），由后端起任务时读取。
+     ⚠️ 监听器一律包一层 `function () { saveEngine(); }`：直接把 saveEngine 挂上去时，
+        第一个参数是 DOM Event，会被当成「用户选了文件夹」，于是切到「内置 OCR」
+        反而往后端提交 engine=plugin + 一个 Event 当路径（后端报 {'isTrusted': True}），
+        落库失败又不刷新界面 —— 下拉停在 OCR、状态行仍写着外部插件。 */
   var scEngines = null;
   var engineLoaded = false;
 
-  function scEngineText() {
-    if (!scEngines) return '';
-    var one = (scEngines.engines || []).filter(function (x) {
-      return x.id === scEngines.engine;
-    })[0];
-    var tail = scEngines.engine === 'ocr' ? ''
-      : (scEngines.pluginOk ? '（插件已就绪' + (scEngines.pythonOk ? '' : '，但没找到能跑它的 Python') + '）'
-                            : '（插件路径无效）');
-    return (one ? one.name : scEngines.engine) + tail;
+  function scMode() {
+    return (el.scEngine && el.scEngine.value === 'plugin') ? 'plugin' : 'ocr';
+  }
+
+  /* 下拉决定「插件路径」整行的可见性与可用性。
+     内置模式下必须连行一起收起并禁用：路径留着也生效不了，能改只会造成状态错乱。 */
+  function applyEngineGate(mode) {
+    var off = mode !== 'plugin';
+    if (el.scPluginRow) el.scPluginRow.hidden = off;
+    if (el.scPlugin) el.scPlugin.disabled = off;
+    if (el.scPluginPick) el.scPluginPick.disabled = off;
+  }
+
+  function engineNoteText(mode) {
+    if (mode !== 'plugin') {
+      return '当前：默认内置 OCR —— 读画面上的歌名条切歌，不需要插件，也不联网。';
+    }
+    if (!scEngines || !scEngines.pluginOk) {
+      return '当前：插件 —— 路径无效，点「选择文件夹」指到 songcut_fix.py 所在目录。';
+    }
+    return '当前：插件 —— 定位与歌名都交给 songcut_fix.py'
+      + (scEngines.pythonOk ? '（已就绪）。' : '（但没找到能跑它的 Python，识别会失败）。');
   }
 
   function syncEngineUI(d) {
     scEngines = d || scEngines;
     if (!scEngines) return;
-    if (el.scEngine && el.scEngine.value !== scEngines.engine) el.scEngine.value = scEngines.engine;
+    var mode = scEngines.engine === 'plugin' ? 'plugin' : 'ocr';
+    if (el.scEngine && el.scEngine.value !== mode) el.scEngine.value = mode;
     if (el.scPlugin && document.activeElement !== el.scPlugin) {
       el.scPlugin.value = scEngines.plugin || '';
     }
@@ -6672,11 +6687,8 @@
         return '<option value="' + esc(p) + '"></option>';
       }).join('');
     }
-    if (el.scEngineNote) {
-      var warn = scEngines.engine !== 'ocr' && !scEngines.pluginOk;
-      el.scEngineNote.textContent = '当前：' + scEngineText()
-        + (warn ? '。插件不可用 —— 识别会退回内置画面 OCR。' : '。');
-    }
+    applyEngineGate(mode);
+    if (el.scEngineNote) el.scEngineNote.textContent = engineNoteText(mode);
   }
 
   function loadEngines() {
@@ -6686,17 +6698,21 @@
       .catch(function () { /* 后端没起来时不打扰 */ });
   }
 
-  function saveEngine() {
+  /* mode/path 都由调用方显式给出（不再靠「第一个参数是不是真值」猜意图）。 */
+  function saveEngine(mode, path) {
     if (!el.scEngine) return;
-    var eng = el.scEngine.value;
-    var path = (el.scPlugin && el.scPlugin.value || '').trim();
-    // 选了插件模式但路径还空着：先用扫描到的第一个（用户多半就是它），
-    // 否则后端会以「没指定路径」拒绝，看着像点了没反应。
-    if (eng !== 'ocr' && !path && scEngines && (scEngines.options || []).length) {
-      path = scEngines.options[0];
-      if (el.scPlugin) el.scPlugin.value = path;
+    mode = mode || scMode();
+    var body = { engine: mode };
+    if (mode === 'plugin') {
+      var p = (path != null ? String(path) : (el.scPlugin && el.scPlugin.value || '')).trim();
+      // 路径空着就用扫描到的第一个，免得「选了插件但什么都没填」被后端拒绝
+      if (!p && scEngines && (scEngines.options || []).length) {
+        p = scEngines.options[0];
+        if (el.scPlugin) el.scPlugin.value = p;
+      }
+      body.plugin = p;
     }
-    var body = { engine: eng, plugin: path };
+    applyEngineGate(mode);          // 先让界面跟手，不等后端
     fetch('/api/songcut/engine', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -6704,10 +6720,16 @@
     }).then(function (r) {
       return r.json().then(function (d) { return { ok: r.ok, d: d }; });
     }).then(function (x) {
-      if (!x.ok) { pvToast('保存失败：' + ((x.d && x.d.error) || '未知')); return; }
-      pvToast('识别来源已保存：' + (el.scEngine.options[el.scEngine.selectedIndex] || {}).text);
+      if (!x.ok) {
+        pvToast('保存失败：' + ((x.d && x.d.error) || '未知'));
+        loadEngines();              // 失败就把界面拉回后端真实状态，别让下拉说谎
+        return;
+      }
+      pvToast(mode === 'plugin' && path != null
+        ? '已启用插件：' + x.d.plugin
+        : '识别来源已保存：' + (mode === 'plugin' ? '插件' : '默认内置 OCR'));
       loadEngines();
-    }).catch(function (e) { pvToast('保存失败：' + e); });
+    }).catch(function (e) { pvToast('保存失败：' + e); loadEngines(); });
   }
 
   function openSongcut(auto) {
@@ -8493,8 +8515,19 @@
 
     /* 自动歌切：入口在设置页，面板在播放器下方。识别全部走后端。 */
     if (el.btnOpenSongcut) el.btnOpenSongcut.addEventListener('click', openSongcut);
-    if (el.scEngine) el.scEngine.addEventListener('change', saveEngine);
-    if (el.scPlugin) el.scPlugin.addEventListener('change', saveEngine);
+    if (el.scEngine) el.scEngine.addEventListener('change', function () { saveEngine(); });
+    if (el.scPlugin) el.scPlugin.addEventListener('change', function () { saveEngine('plugin'); });
+    if (el.scPluginPick) el.scPluginPick.addEventListener('click', function () {
+      if (el.scPlugin && el.scPlugin.disabled) return;      // 内置模式下按钮是禁用的
+      var cur = (el.scPlugin && el.scPlugin.value || '').trim()
+        || ((scEngines && scEngines.plugin) || '');
+      var start = cur && /\.py$/i.test(cur) ? cur.replace(/[\\/][^\\/]+$/, '') : cur;
+      fsOpen(start, function (dir) {
+        // 选完文件夹即生效：切到插件模式 + 落库（不用再点别的）
+        if (el.scPlugin) el.scPlugin.value = dir;
+        saveEngine('plugin', dir);
+      });
+    });
     // ⚠️ 不能在这里直接 loadEngines()：这一段在 el 还没填充之前执行，
     //    el.scEngine 是 undefined，函数会静默返回（实测下拉停在默认值、路径框空白）。
     //    改到「设置页第一次打开」时再拉。
@@ -10940,6 +10973,8 @@
       btnOpenSongcut: document.getElementById('btn-open-songcut'),
       scEngine: document.getElementById('sc-engine'),
       scPlugin: document.getElementById('sc-plugin'),
+      scPluginRow: document.getElementById('sc-plugin-row'),
+      scPluginPick: document.getElementById('sc-plugin-pick'),
       scEngineNote: document.getElementById('sc-engine-note'),
       scPluginList: document.getElementById('sc-plugin-list'),
       btnAutoSongcut: document.getElementById('btn-auto-songcut'),
