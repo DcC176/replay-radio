@@ -22,6 +22,9 @@ __pycache__/
 # 全部为可重算的中间结果，删掉不影响运行。
 tools/.*/
 tools/_rejected/
+# 源码模式跑 tools/serve.py 时，歌切帧缓存会落在 tools/tools/.songcut（APPDIR 已指向 tools/）。
+# 一次 2 小时场次约 150MB，纯缓存，删掉无影响；不忽略的话 git status 会被它刷屏。
+tools/tools/
 
 # ============================================================
 # PyInstaller 打包中间产物（约 13 MB）

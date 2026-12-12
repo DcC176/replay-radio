@@ -6539,16 +6539,11 @@
           if (el.scNote) {
             var named = Math.round(d.named || 0);
             var voiced = Math.round(d.voiced || 0);
-            /* 没装上 OCR 增强包时探针跑不起来，只能退回左上角那条老区域 ——
-               这时分段和歌名都可能偏，必须说清楚，否则用户只会觉得「又不准了」。 */
-            var weak = d.box && d.box.src === 'fallback';
             el.scNote.textContent = '识别完成：' + got.length + ' 首'
               + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
               + (voiced ? '，另有 ' + voiced + ' 首音频偏静、可能不是歌' : '')
               + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。'
               + (d.engine === 'plugin' ? '来源：插件。' : '')
-              + (weak ? '⚠️ 没定位到「歌名条」：没装 OCR 增强包时只能退回固定区域，'
-                      + '分段会偏多、歌名基本读不出来。装好包再跑一次。' : '')
               + '可改起止时间与歌名，再点「应用到本场」。';
           }
         } else {

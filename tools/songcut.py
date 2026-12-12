@@ -179,6 +179,19 @@ def _same_line(a, b):
     return difflib.SequenceMatcher(None, a["t"], b["t"]).ratio() >= 0.75
 
 
+def _min_sim(texts):
+    """跨时刻的**最小**两两相似度。
+
+    歌名条换歌时是换成另一首（相似度≈0），而水印/日期/台标只有 OCR 抖动
+    （实测 0.76~1.00）。所以「最小相似度很低」= 这块文字真的换过内容。
+    """
+    import difflib
+    if len(texts) < 2:
+        return 0.0
+    return min(difflib.SequenceMatcher(None, a, b).ratio()
+               for i, a in enumerate(texts) for b in texts[i + 1:])
+
+
 def _slots(spots):
     """spots = [[line, ...], ...]（每组相隔几秒）→ 槽位列表。
 
@@ -227,6 +240,7 @@ def _slots(spots):
                     "uniq": len(set(reps)), "texts": reps,
                     "h": m["y1"] - m["y0"], "w": m["x1"] - m["x0"],
                     "score": float(np.mean(m["scores"])) if m["scores"] else 0.0,
+                    "minsim": _min_sim(reps),
                     "timelike": bool(_TIME_LIKE.match(reps[0] if reps else ""))})
     return out
 
@@ -249,7 +263,8 @@ def _probe_frame(ff, url, out, t):
 def probe_title_box(ff, url, dur, workdir):
     """用 3 组 × 2 帧的整帧 OCR，找出「歌名条」的位置。
 
-    返回归一化框（含 blanks：要抹掉的计时器列）；找不出来返回 None，调用方用 FALLBACK_BOX。
+    返回归一化框（含 blanks：要抹掉的计时器列）；找不出来返回 None —— 调用方据此**报错**，
+    不再退回固定区域（没有歌名条还硬读，只会产出水印/聊天当歌名）。
     成本：6 次 seek（720P 约 1~10 秒/次，视频镜像快慢差别很大），结果按 (cid, 时长) 缓存。
     """
     if not dur or dur < 120:
@@ -273,20 +288,24 @@ def probe_title_box(ff, url, dur, workdir):
         return None
     lines = []
     for grp in spots:
-        one = None
+        got = []
         for p in grp:
             r = _norm_ocr(p)          # None = 没有 RapidOCR
             if r is None:
                 return None
             if r:
-                one = r
-                break
-        # ⚠️ 每个 spot 只留一帧代表：_slots 要的是「spot → 帧 → 行」三层结构，
-        #    直接塞「行列表」会退化成一层，取 slots 时把 dict 当 list 迭代。
-        lines.append([one or []])
+                got.append(r)
+        # ⚠️ 每组的**两帧都要喂进去**：_slots 里那条「组内两帧同一处文字不变」
+        #    （`_same_line`）才是「标题 vs 聊天/歌词」的分水岭。以前这里只留第一帧有内容的，
+        #    等于把判据整个丢掉 —— 实测把手机聊天面板里的一行当成歌名条，
+        #    14 段的「歌名」全是用户名与弹幕，整场白跑 13 分钟。
+        lines.append(got if got else [[]])
     cand = [c for c in _slots(lines)
             if c["spots"] >= 2 and c["uniq"] >= 2 and not c["timelike"]
-            and c["h"] <= 0.10 and c["w"] >= 0.04]
+            and c["h"] <= 0.10 and c["w"] >= 0.04
+            # 跨时刻的「最小相似度」必须低：水印/日期只在抖动（≥0.76），
+            # 歌名换歌是真的换（≈0）。少了这条，没有歌名条的场次会去读左上角水印。
+            and c["minsim"] <= 0.60]
     if not cand:
         return None
 
@@ -1466,7 +1485,7 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
 
     box = None
     if region and region in REGIONS:
-        # 调试/兜底：用老区域，跳过探针
+        # 调试：强制用老区域，跳过探针（只给命令行/测试用，界面上走不到）
         box = dict(FALLBACK_BOX)
         box["blanks"], box["src"], box["texts"] = [], "region:" + region, []
     if box is None:
@@ -1476,7 +1495,13 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
         except Exception:
             box = None
         if box is None:
-            box = dict(FALLBACK_BOX)
+            # 以前这里退回 FALLBACK_BOX（左上角），等于「随手读点字当歌名」：
+            # 没有歌名条的场次会切出一堆假段落、歌名全是水印/聊天/歌词。
+            # 宁可当场说清，也不要让用户等十几分钟拿到错答案。
+            raise RuntimeError(
+                "这一场找不到「歌名条」：内置 OCR 只读画面上「正在播放」的那一行字，"
+                "这场画面里没有（只有聊天/歌词/水印），或探针取帧失败。"
+                "把「歌名识别来源」换成「插件」再试，或改用分段面板手动标注。")
 
     say("抽帧 + 音频（顺序解码）", 0.10 if not pre_songs else 0.50)
     base_p = 0.10 if not pre_songs else 0.50
