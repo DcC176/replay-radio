@@ -868,7 +868,113 @@ def audio_check(songs, levels, step):
             s["conf"] = 0.35
 
 
-def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
+def audio_profile(pcm_path, hop=1.0):
+    """逐 hop 秒的 (rms, 低频占比)：bass = 40~200Hz 能量 / 全带能量。
+
+    为什么需要比 `audio_levels` 更细：切点校验要看「切点前 8 秒 vs 后 8 秒」，
+    step=5 秒的窗太粗，一个窗就把边界跨过去了。
+    PCM 是抽帧时顺带产出的（一次解码两用），所以这步**不需要额外下载**；
+    2 小时场次 7200 窗，实测整片计算 1~2 秒。
+    """
+    if not pcm_path or not os.path.exists(pcm_path):
+        return None
+    SR = 8000
+    win = int(SR * hop)
+    if win <= 0:
+        return None
+    freq = np.fft.rfftfreq(win, 1.0 / SR)
+    bmask = (freq >= 40) & (freq <= 200)
+    hann = np.hanning(win)
+    rms, bass = [], []
+    try:
+        with open(pcm_path, "rb") as f:
+            while True:
+                chunk = f.read(win * 2 * 600)        # 600 窗一块：控住峰值内存
+                if len(chunk) < win * 2:
+                    break
+                a = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+                n = len(a) // win
+                a = a[:n * win].reshape(n, win)
+                rms.extend(np.sqrt((a * a).mean(axis=1)).tolist())
+                spec = np.abs(np.fft.rfft(a * hann, axis=1)) ** 2
+                bass.extend((spec[:, bmask].sum(axis=1) / (spec.sum(axis=1) + 1e-9)).tolist())
+    except OSError:
+        return None
+    if not rms:
+        return None
+    return {"hop": hop,
+            "rms": np.asarray(rms, dtype=np.float32),
+            "bass": np.asarray(bass, dtype=np.float32)}
+
+
+def audio_cut_check(songs, prof, span=8.0, merge_short=120.0):
+    """用音频给「画面判出来的切点」投一次票。
+
+    画面切点有两种来源：真的换歌，或**歌名条被横幅/通知遮住**（祈心那场的
+    「企鹅Moe活动通知群」就是这么顶掉『歌名:雨爱』的）。区别在音频：
+    真换歌通常伴随停顿/能量落差，遮挡只是文字变了。
+
+    但**不按「音频平就合并」一刀切**：连续混音里两首歌可以没有停顿，
+    而歌名不同就是铁证。所以只在「两边有一边没读到名字 + 有一边是 <120 秒的碎片」
+    时合并，其余只标记 `cutAudio='flat'`（低置信），让人自己看。
+    """
+    stats = {"checked": 0, "flat": 0, "merged": 0}
+    if not prof or len(songs) < 2:
+        return stats
+    hop = prof["hop"]
+    rms, bass = prof["rms"], prof["bass"]
+    n = len(rms)
+    out = []
+    for i, s in enumerate(songs):
+        if s is None:
+            continue
+        s.pop("cutAudio", None)
+        if i + 1 >= len(songs):
+            out.append(s)
+            continue
+        nxt = songs[i + 1]
+        # 只校验**真正相邻**的切点（前后段相接或间隔很短）：段尾与下一段之间隔着
+        # 大段空白时，那是「歌停了/开始聊天」，音频当然没有突变，拿它投票只会误报。
+        if float(nxt["t0"]) - float(s["t1"]) > 25.0:
+            out.append(s)
+            continue
+        t = float(s["t1"])
+        a0 = max(0, int((t - span) / hop))
+        a1 = max(a0 + 1, int(t / hop))
+        b0 = a1
+        b1 = min(n, int((t + span) / hop))
+        if b1 <= b0 or a1 > n:
+            out.append(s)
+            continue
+        mb = float(rms[a0:a1].mean()) if a1 > a0 else 0.0
+        ma = float(rms[b0:b1].mean()) if b1 > b0 else 0.0
+        ratio = (ma / mb) if mb > 0.002 else 1.0
+        d_bass = abs(float(bass[b0:b1].mean()) - float(bass[a0:a1].mean()))
+        stats["checked"] += 1
+        if not (0.75 <= ratio <= 1.33 and d_bass < 0.04):
+            out.append(s)
+            continue
+        stats["flat"] += 1
+        s["cutAudio"] = "flat"
+        # 不改段数，只降置信：和 audio_check 的「可能不是歌」同一套表达，
+        # 由人决定要不要删；「音频平就合并」会误伤连续混音里的真换歌。
+        s["conf"] = round(min(float(s.get("conf") or 0.6), 0.6), 2)
+        short = min(float(s["t1"]) - float(s["t0"]), float(nxt["t1"]) - float(nxt["t0"]))
+        if (not s.get("name") or not nxt.get("name")) and short < merge_short:
+            s = dict(s)
+            s["t1"] = nxt["t1"]
+            s["name"] = s.get("name") or nxt.get("name") or ""
+            s["cutAudio"] = "merged"
+            s["conf"] = round(max(float(s.get("conf") or 0.0), float(nxt.get("conf") or 0.0)), 2)
+            stats["merged"] += 1
+            # 跳过被吞掉的那一段
+            songs[i + 1] = None
+        out.append(s)
+    songs[:] = [x for x in out if x]
+    return stats
+
+
+def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70, prof=None):
     """音频维度的**补充切分**：一段里出现「长时间无声」= 两首之间真的断开了。
 
     这是音频唯一能给分段带来的硬证据（其余音频信息读不出歌名，不做承诺）。
@@ -906,7 +1012,20 @@ def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
                 mid_t = (a + i - run / 2.0) * step
                 cuts.append(mid_t)
             run = 0
-        keep = [t0] + [c for c in cuts if mid_piece <= c - t0 and t1 - c >= mid_piece] + [t1]
+        if prof is not None and cuts:
+            # 低频守卫：真正的「歌停了」会连低频一起消失；单纯的「歌声渐弱/轻声段」
+            # 低频还在（人声基频 80~200Hz 正好落在这带），不该切。
+            hop = prof["hop"]
+            bb = prof["bass"][int(t0 / hop):int(t1 / hop)]
+            base = float(np.median(bb)) if bb.size else 0.0
+            if base > 0.02:
+                cuts = [c for c in cuts
+                        if float(prof["bass"][max(0, int((c - 2) / hop)):
+                                             max(1, int((c + 2) / hop))].mean()) < base * 0.5]
+        # ⚠️ 这里原来写的是 `mid_piece`，而形参叫 `min_piece` —— 只要真的进入
+        #    「长段要切」的分支就 NameError，被 run() 里的 except 吞掉，
+        #    等于音频补切从未生效（v1.9.65 修）。
+        keep = [t0] + [c for c in cuts if min_piece <= c - t0 and t1 - c >= min_piece] + [t1]
         keep = sorted(set(round(x, 1) for x in keep))
         for i in range(len(keep) - 1):
             piece = dict(s)
@@ -914,9 +1033,13 @@ def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
                          conf=round(min(0.55, float(s.get("conf") or 0.55)), 2))
             out.append(piece)
             n_cut += 1
-    if n_cut > len(songs):
+    # ⚠️ 这里原来写的是 `if n_cut > len(songs)`：n_cut 只数「被切段的片数」，
+    #    一个长段切成 2 片才 +2，而段数通常 9~24 —— 条件几乎永不成立，
+    #    于是切点算出来了也不替换，整条音频补切等于没跑（v1.9.65 修）。
+    n_split = len(out) - len(songs)
+    if n_split > 0:
         songs[:] = sorted(out, key=lambda x: x["t0"])
-    return n_cut
+    return n_split
 
 
 _RAPID = {"obj": None, "tried": False}
@@ -1537,11 +1660,15 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
             sens=1.05 if deep else 1.15)
     say("音频校验（有没有人在唱）", 0.80)
     levels = []
+    cut_stats = {}
     if not pre_songs:
         try:
             levels = audio_levels(pcm, step)
             audio_check(songs, levels, step)
-            audio_split(songs, levels, step)
+            prof = audio_profile(pcm)
+            audio_split(songs, levels, step, prof=prof)
+            # 切点校验放在切分**之后**：切分新增的断点有静音本身作证，不必再投票
+            cut_stats = audio_cut_check(songs, prof)
         except Exception:
             pass
     say("识别歌名（本地 OCR）", 0.84)
@@ -1570,6 +1697,7 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
         "voiced": sum(1 for s in songs if (s.get("audio") is not None
                                           and float(s.get("audio") or 0) < 0.5)),
         "hasAudio": bool(levels) or bool(pre_songs),
+        "audioCuts": cut_stats,
         "ocr": bool(_RAPID.get("obj")),
         "songs": songs,
         "elapsed": round(time.time() - t_start, 1),
