@@ -1327,20 +1327,32 @@ def run_plugin(path, python_cmd, bvid, cid, recognize=False, timeout=3600, on_ph
         cmd += ["--recognize", "--separate-vocals"]
     if on_phase:
         on_phase("外部插件：拉音频 + 定位" + ("（含识别）" if recognize else ""))
-    r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(path)),
+    # ⚠️ 必须给子进程强制 UTF-8：插件的 Logger 用 `print(line)` 打日志，
+    #    而它开头就会打印视频标题（`BV %s cid=%s dur=%.0fs title=%s`）。
+    #    本机（中文 Windows，用户从资源管理器启动）子进程 stdout 是 GBK，
+    #    标题里只要有一个 ⭐/emoji 就 UnicodeEncodeError: 'gbk' codec can't encode
+    #    character '\u2b50'，整次识别在**第 0.5 秒**中止，只留一个 fatal JSON。
+    #    PYTHONUTF8 让 stdout/stderr 一律 UTF-8；errors=replace 保证真有怪字符也不炸。
+    child_env = dict(os.environ)
+    child_env["PYTHONUTF8"] = "1"
+    child_env["PYTHONIOENCODING"] = "utf-8:replace"
+    t_start = time.time()
+    r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(path)), env=child_env,
                        capture_output=True, timeout=timeout,
                        creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
     js = None
-    for p in (out,):
+    # ⚠️ 只认**本次跑出来的**结果：插件失败时会备份旧 JSON 而不覆写（.prev），
+    #    如果这里只判断「文件存在」，就会把上一次的成功结果当成本次成功
+    #    （实测：失败退 2 的那次被读成 48 首、elapsed 还是上一轮的 205.3s）。
+    if os.path.exists(out) and os.path.getmtime(out) >= t_start - 1:
         try:
-            with open(p, encoding="utf-8") as f:
+            with open(out, encoding="utf-8") as f:
                 js = json.load(f)
-            break
         except (OSError, ValueError):
             js = None
     if js is None:
         tail = (r.stderr or b"")[-400:].decode("utf-8", "replace")
-        raise RuntimeError("插件没产出 JSON（退出码 %s）：%s" % (r.returncode, tail.strip()[:200]))
+        raise RuntimeError("插件没产出新结果（退出码 %s）：%s" % (r.returncode, tail.strip()[:200]))
     if js.get("fatal"):
         raise RuntimeError("插件失败：%s" % str(js["fatal"])[:200])
     songs = []

@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.61"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.62"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -3079,10 +3079,6 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
                             pluginMeta=r.get("plugin") or {},
                             qn=r.get("qn") or 0,
                             elapsed=r.get("elapsed") or 0)
-    except Exception as e:
-        with SONG_LOCK:
-            SONG_JOB.update(running=False, phase="失败", error=str(e),
-                            elapsed=round(time.time() - SONG_JOB["started"], 1))
     except Exception as e:
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="失败", error=str(e),
