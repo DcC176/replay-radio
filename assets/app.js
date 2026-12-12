@@ -6543,7 +6543,12 @@
               + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
               + (voiced ? '，另有 ' + voiced + ' 首音频偏静、可能不是歌' : '')
               + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。'
-              + (d.engine === 'plugin' ? '来源：插件。' : '')
+              + (d.engine === 'plugin'
+                  ? (d.fallbackFrom === 'ocr'
+                     ? '来源：插件（画面里没有歌名条，已自动改用）。'
+                     : '来源：插件。')
+                  : '')
+              + (d.nameFill ? '其中 ' + d.nameFill + ' 段歌名由音频识别补全。' : '')
               + '可改起止时间与歌名，再点「应用到本场」。';
           }
         } else {

@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.63"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.64"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -3050,7 +3050,9 @@ def _song_hints(sid, cid=""):
 def _songcut_worker(bvid, cid, step, region, dur, deep=False):
     global SONG_JOB
     try:
-        from songcut import run as songcut_run
+        # 识别引擎层（v1.9.64）：内置 OCR / 插件统一走 run_engine，
+        # 回退与「音频指纹补名」都在那一层，这里只管进度与结果搬运。
+        import song_engines
         def progress(phase, ratio):
             with SONG_LOCK:
                 SONG_JOB["phase"] = phase
@@ -3062,11 +3064,15 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
         #   · 帧缓存必须放 APPDIR：打包版 __file__ 在 %TEMP%\_MEI 里，放那儿每次启动都丢，
         #     等于每次重跑都白抽一遍帧（2 小时的场次要多花好几分钟）
         cfg = song_engine_get()
-        r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep, hints=hints,
-                        cache_dir=os.path.join(APPDIR, "tools", ".songcut"),
-                        cookie=sessdata(), engine=cfg.get("engine") or "ocr",
-                        plugin=cfg.get("plugin") or "",
-                        plugin_py=cfg.get("python") or "")
+        r = song_engines.run_engine({
+            "bvid": bvid, "cid": cid, "step": step, "region": region, "dur": dur,
+            "deep": deep, "hints": hints, "progress": progress,
+            "cache_dir": os.path.join(APPDIR, "tools", ".songcut"),
+            "cookie": sessdata(),
+            "engine": cfg.get("engine") or "ocr",
+            "plugin": cfg.get("plugin") or "",
+            "plugin_py": cfg.get("python") or "",
+        })
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="完成", progress=1.0,
                             songs=r.get("songs") or [], frames=r.get("frames") or 0,
@@ -3077,6 +3083,13 @@ def _songcut_worker(bvid, cid, step, region, dur, deep=False):
                             ocr=bool(r.get("ocr")),
                             box=r.get("box") or {},
                             pluginMeta=r.get("plugin") or {},
+                            # engine 取**实际跑完的那条链**（回退后是 plugin），
+                            # 前端据此写「来源：插件（已自动改用）」；
+                            # 用户选的仍是 songcut_engine.json 里那个值。
+                            engine=r.get("engine") or SONG_JOB.get("engine") or "ocr",
+                            fallbackFrom=r.get("fallbackFrom") or "",
+                            fallbackWhy=r.get("fallbackWhy") or "",
+                            nameFill=r.get("nameFill") or 0,
                             qn=r.get("qn") or 0,
                             elapsed=r.get("elapsed") or 0)
     except Exception as e:
@@ -3122,7 +3135,8 @@ def api_songcut_start(obj):
                     "phase": "排队", "progress": 0.0, "songs": [], "frames": 0,
                     "peaks": 0, "hasSongline": False, "named": 0, "error": "",
                     "box": {}, "qn": 0, "started": time.time(), "elapsed": 0.0,
-                    "engine": song_engine_get().get("engine") or "ocr"}
+                    "engine": song_engine_get().get("engine") or "ocr",
+                    "fallbackFrom": "", "fallbackWhy": "", "nameFill": 0}
     threading.Thread(target=_songcut_worker, args=(bvid, cid, step, region, dur, deep),
                      daemon=True).start()
     return 200, {"ok": True, "cid": cid, "step": step, "deep": deep}

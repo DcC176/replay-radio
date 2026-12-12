@@ -62,6 +62,14 @@ FALLBACK_BOX = {"x0": 0.0, "y0": 0.006, "x1": 0.58, "y1": 0.064, "blanks": [],
 COOKIE = {"v": ""}          # 由 serve.py 注入登录态（720P 需要），空串照样能跑 360P
 
 
+class NoTitleBar(RuntimeError):
+    """画面里找不到「正在播放」那一行字。
+
+    单独一个类型是为了让上层（song_engines）只对这一种失败做**回退**：
+    网络失败、ffmpeg 抽帧失败都要原样报错，不能拿插件去掩盖。
+    """
+
+
 def _hdr():
     """ffmpeg 拉流用的请求头。带 Cookie 才能拿 720P（只有 UA/Referer 时给 360P）。"""
     h = "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA
@@ -1498,7 +1506,7 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
             # 以前这里退回 FALLBACK_BOX（左上角），等于「随手读点字当歌名」：
             # 没有歌名条的场次会切出一堆假段落、歌名全是水印/聊天/歌词。
             # 宁可当场说清，也不要让用户等十几分钟拿到错答案。
-            raise RuntimeError(
+            raise NoTitleBar(
                 "这一场找不到「歌名条」：内置 OCR 只读画面上「正在播放」的那一行字，"
                 "这场画面里没有（只有聊天/歌词/水印），或探针取帧失败。"
                 "把「歌名识别来源」换成「插件」再试，或改用分段面板手动标注。")

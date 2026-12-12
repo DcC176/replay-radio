@@ -36,7 +36,7 @@ OUT = os.path.join(ROOT, "发布")
 # 这些 build_* 目录纯属缓存（不进包、不进版本库），可以随时手动删除。
 BUILD = os.path.join(ROOT, "build_%s" % time.strftime("%Y%m%d_%H%M%S"))
 
-APP_VERSION = "1.9.63"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
+APP_VERSION = "1.9.64"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
 PYI_NAME = "ReplayRadio"                  # PyInstaller 内部用名（ASCII）
 # 给用户的文件名带版本号 —— 发布目录里会同时存在多个版本，一眼能看出哪个是新的。
 # 内部标识（APP_TAG、释放目录、实例探测）都走 HTTP 或固定字符串，**不依赖这个文件名**，
@@ -298,6 +298,10 @@ def build_exe():
         # 自动歌切：serve.py 的 /api/songcut/* 在后台线程里 import 它（同一套抽帧+差分）。
         # 与 auto_segments/seg_refine 一样是运行时才 import，静态分析看不到，必须显式带上。
         "--add-data", os.path.join(ROOT, "tools", "songcut.py") + os.pathsep + "tools",
+        # 识别引擎层（v1.9.64）：serve 的 worker 里 `import song_engines`，
+        # 同样是运行时导入，静态分析看不到。
+        "--add-data", os.path.join(ROOT, "tools", "song_engines.py") + os.pathsep + "tools",
+        "--hidden-import", "song_engines",
         # 歌名 OCR：songcut.py 用 subprocess 调这个脚本（Windows 自带 Windows.Media.Ocr）。
         # 它不是 Python 模块，PyInstaller 不会自动收集，必须显式带上。
         "--add-data", os.path.join(ROOT, "tools", "ocr_songname.ps1") + os.pathsep + "tools",
