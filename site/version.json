@@ -1,10 +1,10 @@
 {
-  "version": "1.9.65",
-  "name": "ReplayRadio-v1.9.65.exe",
-  "size": 57601878,
-  "sha256": "20d0e875b601c4e3ef557ce516ef7f708d4d90495ef16aeab0d90469afa6c692",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.65/ReplayRadio-v1.9.65.exe",
-  "published": "2026-12-12T16:29:31Z",
-  "notes": "歌名识别更稳；Release 附 OCR 增强包与插件全量包，公告里说明两种识别方式的区别与用法",
+  "version": "1.9.70",
+  "name": "ReplayRadio-v1.9.70.exe",
+  "size": 57612013,
+  "sha256": "12a5c505aa11e756d9c72e77c9663c33dc5b2d4580dd9cad313105a64b249a31",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.70/ReplayRadio-v1.9.70.exe",
+  "published": "2026-12-14T16:18:33Z",
+  "notes": "最新回放改为站内播放不再遇 404；开播状态与录制更稳定；歌切临时音频用完即清",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
