@@ -6195,7 +6195,7 @@
            唯一的加固是「点了不要落到 404」：面板打开时会校验这几期在 B 站还可见否，
            已不可见的条目撤掉 href（点不动）、置灰、小字写明 —— 仍保留在列表里备查。 */
         html += '<a class="status-item" data-bvid="' + esc(p.bvid) + '"'
-          + ' href="' + esc(p.url) + '" target="_blank" rel="noopener">'
+          + ' href="' + esc(videoUrl(p)) + '" target="_blank" rel="noopener">'
           + '<img class="status-item-thumb" src="' + esc(thumbSrc(p, '240w_150h_1c.webp')) + '" alt="" '
           + 'loading="lazy">'
           + '<div class="status-item-main">'
@@ -6233,6 +6233,18 @@
     el.statusFabDot.hidden = !(hasNewContent() || living);
   }
 
+  /* 回放地址统一成 B 站标准形态：`https://www.bilibili.com/video/<BV号>/`
+     —— 带尾斜杠，与 B 站自己跳转后的地址、以及分享链接的路径部分完全一致
+     （分享链接多出来的 `?vd_source=` 只是来源追踪参数，B 站不要求它，见 v1.9.69 实测）。
+     **不直接信清单里存的 url**：缓存可能是旧格式，且 bvid 是权威的、url 是派生的。 */
+  function videoUrl(p) {
+    var bv = (p && p.bvid) || '';
+    if (/^BV[0-9A-Za-z]{10}$/.test(bv)) {
+      return 'https://www.bilibili.com/video/' + bv + '/';
+    }
+    return (p && p.url) || '';
+  }
+
   /* 「最新回放」是**外部链接**（新标签页开 B 站原稿）。
      这里只做一件事：先问 B 站这几期还打不打得开，失效的把 href 撤掉并置灰 ——
      否则 UP 删稿/转私有的人一点就是「视频不见了」，看起来像我们给错了链接。 */
@@ -6245,9 +6257,19 @@
       .then(function (d) {
         var st = (d && d.status) || {};
         Object.keys(st).forEach(function (bv) {
-          if (st[bv] !== 'gone') return;      // unknown（限流/断网）不动，别误伤
           var it = el.statusBody.querySelector('.status-item[data-bvid="' + bv + '"]');
           if (!it) return;
+          if (st[bv] !== 'gone') {
+            // unknown（限流/断网）：**不动链接**，只是把「没确认」说清楚，
+            // 免得用户点进去才发现打不开，又以为是链接格式的问题
+            if (st[bv] === 'unknown') {
+              var m0 = it.querySelector('.status-item-meta');
+              if (m0 && m0.textContent.indexOf('未能确认') < 0) {
+                m0.textContent += ' · 未能确认 B 站是否可见';
+              }
+            }
+            return;
+          }
           it.classList.add('is-gone');
           it.removeAttribute('href');         // 点了也不会再跳 404
           it.removeAttribute('target');

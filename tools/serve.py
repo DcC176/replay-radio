@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.68"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.69"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -10789,7 +10789,9 @@ def build_programs():
             "like": stat.get("like", 0),
             "cover": cm.to_https(detail.get("pic", "")),
             "thumb": cm.thumb(detail.get("pic", ""), "320w_200h_1c.webp"),
-            "url": "https://www.bilibili.com/video/%s" % bvid,
+            # 统一成 B 站标准形态（带尾斜杠）：与浏览器里 B 站自己跳转后的地址一致，
+            # 分享链接额外带的 `?vd_source=` 只是来源追踪，B 站不要求（v1.9.69 实测）。
+            "url": "https://www.bilibili.com/video/%s/" % bvid,
             "dm_total": video_dm,
             "dm_per_hour": round(video_dm / (total_dur / 3600.0), 1) if total_dur else 0,
         })
@@ -11889,6 +11891,32 @@ def _programs_rebuild(sid, st):
             _PROGRAMS_BUILDING.pop(sid, None)
 
 
+def _programs_fix_urls(d):
+    """把清单里的 url 统一成 B 站标准形态（带尾斜杠）。
+
+    bvid 是权威值，url 只是它的派生显示 —— 磁盘缓存/进程缓存里可能存着旧格式
+    （无尾斜杠），而前端与「打开到浏览器」要的是一致的标准地址，所以出口处顺手修正。
+    """
+    if not isinstance(d, dict) or not d.get("programs"):
+        return d
+    progs = []
+    changed = False
+    for p in d["programs"]:
+        bv = str((p or {}).get("bvid") or "")
+        want = ("https://www.bilibili.com/video/%s/" % bv
+                if re.fullmatch(r"BV[0-9A-Za-z]{10}", bv) else "")
+        if want and p.get("url") != want:
+            p = dict(p)
+            p["url"] = want
+            changed = True
+        progs.append(p)
+    if not changed:
+        return d
+    out = dict(d)
+    out["programs"] = progs
+    return out
+
+
 def api_programs(refresh=False, hard=False):
     """GET /api/programs?[refresh=1][&hard=1] —— 回放清单。
 
@@ -11957,7 +11985,7 @@ def api_programs(refresh=False, hard=False):
                         threading.Thread(target=_programs_rebuild, args=(sid, st),
                                          daemon=True).start()
                         out["refreshing"] = True
-        return 200, out
+        return 200, _programs_fix_urls(out)
 
     # 一份都没有：只能同步抓（首次访问该主播，避免不了等一次）
     with _PROGRAMS_BUILD_LOCK:
