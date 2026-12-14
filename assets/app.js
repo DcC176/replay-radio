@@ -6162,7 +6162,11 @@
     }
     html += '<div class="status-live-main">'
       + '<div class="status-live-row">'
-      + '<span class="status-pill' + (on ? ' on' : '') + '">' + (on ? '直播中' : '未开播')
+      /* 「准备中」= B 站推了 PREPARING（切码率/断流重连/开场探路）。
+         它**不是未开播**：以前后台把 PREPARING 写成 living=False，胶囊就在
+         「直播中 ↔ 未开播」之间跳（v1.9.67 后端已修，这里补一句话说清状态）。 */
+      + '<span class="status-pill' + (on ? ' on' : '') + '">'
+      + (on ? (live.preparing ? '准备中' : '直播中') : '未开播')
       + '</span><span>' + esc(live.uname || 'UP 主') + '</span></div>';
     if (on) {
       if (live.title) html += '<div class="status-live-title">' + esc(live.title) + '</div>';
@@ -6187,7 +6191,12 @@
         + '<div class="status-block-h">最新回放</div>';
       recent.forEach(function (p) {
         var isNew = seen > 0 && p.pubdate > seen;
-        html += '<a class="status-item" href="' + esc(p.url) + '" target="_blank" rel="noopener">'
+        /* 整条点击 = **在本站播这一期**（bvid 就在清单里，不依赖 B 站还能不能打开），
+           右侧小箭头才是「去 B 站看原稿」。
+           以前整条都跳 B 站：那一条一旦被 UP 删了/转私有，点过去就是
+           「啊叻？视频不见了？」—— 用户要的是看录播，不是看 404。 */
+        html += '<div class="status-item" data-bvid="' + esc(p.bvid) + '" role="button" tabindex="0"'
+          + ' title="在本站播放这一期">'
           + '<img class="status-item-thumb" src="' + esc(thumbSrc(p, '240w_150h_1c.webp')) + '" alt="" '
           + 'loading="lazy">'
           + '<div class="status-item-main">'
@@ -6195,7 +6204,10 @@
           + (isNew ? '<span class="status-new">新</span>' : '') + '</div>'
           + '<div class="status-item-meta">' + esc(p.category) + ' · '
           + esc(relDay(p.pubdate)) + ' · ' + len2(p) + '</div>'
-          + '</div></a>';
+          + '</div>'
+          + '<a class="status-item-ext" href="' + esc(p.url) + '" target="_blank" rel="noopener"'
+          + ' title="在 B 站打开原稿" aria-label="在 B 站打开">↗</a>'
+          + '</div>';
       });
       html += '</div>';
     }
@@ -6209,6 +6221,7 @@
 
     el.statusBody.innerHTML = html;
     bindFaceFallback(el.statusBody);
+    bindStatusItems(recent);
     el.statusLoading.hidden = true;
 
     // 底部：取数时间 + 空间入口
@@ -6222,6 +6235,60 @@
     if (d.live) living = !!d.live.living;
     el.statusFab.classList.toggle('living', living);
     el.statusFabDot.hidden = !(hasNewContent() || living);
+  }
+
+  /* 「最新回放」条目：整条点 = 站内播，↗ = 去 B 站。
+     顺带校验 B 站那边还打不打得开：失效的条目灰掉、外链撤掉，
+     并在小字里写明 —— 而不是让用户点进「视频不见了」。 */
+  function bindStatusItems(list) {
+    if (!el.statusBody) return;
+    var items = el.statusBody.querySelectorAll('.status-item[data-bvid]');
+    [].forEach.call(items, function (it) {
+      var go = function (e) {
+        if (e && e.target && e.target.closest && e.target.closest('.status-item-ext')) return;
+        var bvid = it.getAttribute('data-bvid');
+        if (!bvid) return;
+        e && e.preventDefault && e.preventDefault();
+        statusClose();
+        /* 在歌单/直播间/监控室/设置页时点它，播放器是别人的（applyPlayer 会直接 return），
+           所以先切回回放页再播 —— 否则用户看到的又是「点了没反应」。 */
+        if (state.view !== 'live') {
+          /* 地址栏也要跟上（否则刷新又回到原板块）；hashchange 稍后触发 route，
+             那时再 setView 一次是幂等的。这里先同步切一次，让 playProgram
+             立刻就能往播放器里装 —— 否则 applyPlayer 会因为 view 还没切而 return。 */
+          try { if (location.hash !== '#/live') location.hash = '#/live'; } catch (e) { /* 忽略 */ }
+          if (typeof setView === 'function') setView('live');
+        }
+        playProgram(bvid);          // 清单里就有这一期，直接在本站放
+      };
+      it.addEventListener('click', go);
+      it.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') go(e);
+      });
+    });
+    var bvs = (list || []).map(function (p) { return p.bvid; }).filter(Boolean);
+    if (!bvs.length) return;
+    fetch('/api/video/alive?bvids=' + encodeURIComponent(bvs.join(',')))
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var st = (d && d.status) || {};
+        Object.keys(st).forEach(function (bv) {
+          if (st[bv] !== 'gone') return;      // unknown（限流/断网）不动，别误伤
+          var it = el.statusBody.querySelector('.status-item[data-bvid="' + bv + '"]');
+          if (!it) return;
+          it.classList.add('is-gone');
+          it.title = '这一期在 B 站已不可见，仍可在本站播放';
+          var ext = it.querySelector('.status-item-ext');
+          if (ext) {
+            ext.removeAttribute('href');
+            ext.classList.add('off');
+            ext.title = 'B 站上已不可见';
+          }
+          var meta = it.querySelector('.status-item-meta');
+          if (meta) meta.textContent += ' · B 站已不可见';
+        });
+      })
+      .catch(function () { /* 校验失败不影响站内播放 */ });
   }
 
   function len2(p) {

@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.66"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.67"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -4577,9 +4577,18 @@ def _rc_tick():
         rt["area"] = info.get("area") or rt.get("area") or ""
         rt["living"] = info["living"]
         if not info["living"]:
+            # 「一次查不到在播」不等于下播（v1.9.67）：B 站 get_info 有 CDN 缓存，
+            # 主播切码率/短暂断流的瞬间常返回 live_status=0/2，下一次又变回 1。
+            # 以前一次就转 waiting，卡片在「录制中 ↔ 等待开播」之间来回跳，
+            # 观感就是「录播反复暂停/重启」。改成**连续 2 次（≈8 秒）才认下播**。
+            rt["offN"] = int(rt.get("offN") or 0) + 1
+            if rt["offN"] < 2:
+                rt["next"] = now + 2.0       # 2 秒后复核，别等到 45 秒
+                continue
             rt.update(state="waiting", error="")
             rt["next"] = now + RC_POLL
             continue
+        rt["offN"] = 0
         if skip_re is not None and skip_re.search(info["title"] or ""):
             rt.update(state="waiting", error="标题命中跳过规则")
             rt["next"] = now + RC_POLL
@@ -9743,11 +9752,29 @@ def _chat_parse_nested(sid, payload):
                 j = json.loads(payload[off + 16:off + ln].decode("utf-8", "replace"))
                 cmd = str(j.get("cmd") or "")
                 # B 站主动推的开播/下播：拿到就记下来，供 /api/status/board 直接使用
-                if cmd in ("LIVE", "PREPARING"):
+                #
+                # ⚠️ PREPARING 不等于下播（v1.9.67 修）：主播切码率、断流重连、
+                #    开场前的探路推流都会推 PREPARING，紧接着又是 LIVE。以前这里
+                #    一律写 living=False，而 board 又优先用 WS（3 分钟新鲜期），
+                #    于是状态在「直播中 ↔ 未开播」之间反复横跳 —— 这正是
+                #    「开播状态忽有忽无、录播跟着暂停/重启」的来源。
+                #    现在 PREPARING 只记 preparing 标记，living 沿用上一次已知值。
+                if cmd in ("LIVE", "PREPARING", "LIVE_END"):
                     rid = str(j.get("roomid") or cur_room())
                     with CHAT_LOCK:
-                        LIVE_WS[rid] = {"living": cmd == "LIVE",
-                                        "title": str(j.get("title") or ""),
+                        prev = LIVE_WS.get(rid) or {}
+                        if cmd == "LIVE":
+                            living = True
+                        elif cmd == "LIVE_END":
+                            living = False
+                        else:                       # PREPARING：流未就绪，主播没下播
+                            living = prev.get("living")
+                            if living is None:
+                                living = True       # 从没见过状态时按「在播」算，
+                                                    # 避免开场那几秒被报成「未开播」
+                        LIVE_WS[rid] = {"living": living,
+                                        "preparing": cmd == "PREPARING",
+                                        "title": str(j.get("title") or "") or prev.get("title", ""),
                                         "at": time.time()}
                 data = j.get("data") if isinstance(j.get("data"), dict) else {}
                 if cmd.startswith("SUPER_CHAT_MESSAGE") \
@@ -12013,6 +12040,58 @@ BOARD_TTL = 12.0               # 「主播状态」快照有效期（秒）
 BOARD_REFRESH_GAP = 5.0        # 手动刷新的最小间隔（秒）
 
 
+VIDEO_ALIVE_TTL = 600.0          # 一条视频「还在不在」10 分钟够用
+_VIDEO_ALIVE = {}                # bvid -> (at, "ok"|"gone"|"unknown")
+VIDEO_GONE_CODES = (-404, -403, 62002, 62004)   # 不存在 / 私有 / 不可见 / 审核中
+
+
+def api_video_alive(bvids):
+    """批量问「这些投稿在 B 站还打不打得开」。
+
+    为什么需要它：「主播状态 → 最新回放」里的链接是直达 B 站的，而清单可能有
+    两种情况已经失效 —— ① 离线快照是旧的，那一期后来被 UP 删了/转私有；
+    ② 合集里被 UP 单独下架。点过去就是「啊叻？视频不见了？」（实测过：
+    BV1sK1LzZEDh 与真实号 BV1Sk1LzZEDh 只差大小写，B 站 bvid **区分大小写**，
+    差一个字母就是另一个不存在的视频）。
+    所以点之前先校验，失效的直接不给跳，而不是把人送到 404 页面。
+
+    ⚠️ 只有明确的「不可见」才判 gone；网络错误 / 412 限流一律 unknown ——
+       限流时误判成「视频没了」比不判更糟（用户会以为稿子被删了）。
+    """
+    now = time.time()
+    out = {}
+    todo = []
+    for bv in bvids:
+        bv = str(bv or "").strip()
+        if not bv:
+            continue
+        hit = _VIDEO_ALIVE.get(bv)
+        if hit and now - hit[0] < VIDEO_ALIVE_TTL:
+            out[bv] = hit[1]
+        else:
+            todo.append(bv)
+    todo = todo[:12]                                    # 面板只显示 3 条，留余量
+
+    def one(bv):
+        try:
+            d = bili_get("https://api.bilibili.com/x/web-interface/view?bvid=%s" % bv,
+                         "https://www.bilibili.com/video/%s" % bv)
+            code = int(d.get("code") or 0)
+        except Exception:
+            return bv, "unknown"
+        if code == 0:
+            return bv, "ok"
+        return bv, ("gone" if code in VIDEO_GONE_CODES else "unknown")
+
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+            for bv, st in ex.map(one, todo):
+                _VIDEO_ALIVE[bv] = (now, st)
+                out[bv] = st
+    return 200, {"ok": True, "status": out}
+
+
 def api_status_board(refresh=False):
     """右下角「主播状态」弹窗的数据源。
 
@@ -12050,7 +12129,12 @@ def api_status_board(refresh=False):
     ws = None if refresh else live_ws_hit()
     if ws:
         prev = (hit or {}).get("live") or {}
-        base = {"living": bool(ws.get("living")), "mid": cur_mid(), "room_id": cur_room(),
+        wsl = ws.get("living")
+        # WS 只说「准备中」时没有确定的开播值（None）：沿用上一次 HTTP 的结论，
+        # 绝不把 None 当 False —— 那会让「直播中」的胶囊瞬间变成「未开播」。
+        live_ok = bool(wsl) if wsl is not None else bool(prev.get("living"))
+        base = {"living": live_ok, "preparing": bool(ws.get("preparing")),
+                "mid": cur_mid(), "room_id": cur_room(),
                 "title": ws.get("title") or prev.get("title") or "",
                 "url": "https://live.bilibili.com/%s" % cur_room()}
         # 封面/分区/开播时长这些 WS 不推，沿用上一次 HTTP 的结果，别把弹窗搞秃
@@ -12307,6 +12391,9 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/programs":
             code, obj = api_programs("refresh" in q, "hard" in q)
             return self._json(code, obj)
+        if parsed.path == "/api/video/alive":
+            bvs = ",".join(q.get("bvids") or q.get("bvid") or []).split(",")
+            return self._json(*api_video_alive(bvs))
         if parsed.path == "/api/segments/status":
             return self._json(*api_segments_status())
         if parsed.path == "/api/protocol":

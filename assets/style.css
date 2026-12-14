@@ -2828,6 +2828,25 @@ body.view-dd .status-dock { display: none; }
 
 .status-item:hover { background: var(--panel-2); border-color: var(--line); }
 
+/* 整条现在是 div（点击=站内播放），样式按「可点」来 */
+.status-item { cursor: pointer; align-items: center; }
+.status-item:focus-visible { outline: 2px solid var(--accent, #4b8); outline-offset: 1px; }
+.status-item.is-gone { opacity: .55; }
+
+/* 右侧「去 B 站」小箭头：只有它走外链 */
+.status-item-ext {
+  flex: 0 0 auto;
+  padding: 2px 5px;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  text-decoration: none;
+  border: 1px solid transparent;
+}
+.status-item-ext:hover { color: var(--text); border-color: var(--line); background: var(--panel-2); }
+.status-item-ext.off { opacity: .35; pointer-events: none; }
+
 .status-item-thumb {
   flex: 0 0 68px;
   width: 68px;
