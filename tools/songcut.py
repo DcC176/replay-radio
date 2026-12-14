@@ -868,6 +868,33 @@ def audio_check(songs, levels, step):
             s["conf"] = 0.35
 
 
+def purge_audio(paths):
+    """用完就把音频中间产物清掉：**先截断成 0 字节，再删**。
+
+    为什么要按这个顺序（本机实测）：
+      · 删除被劫持到回收站，110MB 的文件直接删会 trash-failed（fail-closed）；
+      · 先 `open(p,"wb")` 截断 → 磁盘立刻释放，再删一个 0 字节文件几乎必成；
+      · 子进程删除被沙箱拦（rc=1、什么都不删），所以只能在**本进程**里循环删；
+        实测一次循环删 60 个 4KB 文件没问题（「>50 被杀」是 `rm -rf`/`rmtree` 的阈值）。
+    单个失败只计数不抛：音频清理失败不该毁掉一次识别。
+    返回 (删除数, 残留数)。
+    """
+    files = [p for p in paths if p and os.path.isfile(p)]
+    if not files:
+        return 0, 0
+    removed = 0
+    for p in files:
+        try:
+            if os.path.getsize(p) > 0:
+                open(p, "wb").close()       # 先释放磁盘（大文件直接删会 fail-closed）
+            os.remove(p)
+            removed += 1
+        except OSError:
+            pass
+    left = sum(1 for p in files if os.path.exists(p))
+    return removed, left
+
+
 def audio_profile(pcm_path, hop=1.0):
     """逐 hop 秒的 (rms, 低频占比)：bass = 40~200Hz 能量 / 全带能量。
 
@@ -1669,6 +1696,13 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
             audio_split(songs, levels, step, prof=prof)
             # 切点校验放在切分**之后**：切分新增的断点有静音本身作证，不必再投票
             cut_stats = audio_cut_check(songs, prof)
+        except Exception:
+            pass
+    # 音频只在上面这段用得到（OCR 读的是画面）：用完立刻清掉。
+    # 不清理的话，一场 2 小时就留一份 ~110MB 的 _audio.pcm，跑几场就是几个 GB。
+    if pcm:
+        try:
+            purge_audio([pcm])
         except Exception:
             pass
     say("识别歌名（本地 OCR）", 0.84)

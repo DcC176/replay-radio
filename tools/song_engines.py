@@ -14,6 +14,7 @@
          engine("ocr"|"plugin") / plugin / plugin_py / progress(phase, ratio)
     result: songcut.run() 的返回，另加 fallbackFrom / fallbackWhy / nameFill / nameSrc。
 """
+import os
 import time
 
 import songcut
@@ -38,6 +39,25 @@ def _run(ctx, engine):
         cache_dir=ctx.get("cache_dir") or "", cookie=ctx.get("cookie") or "",
         engine=engine, plugin=ctx.get("plugin") or "",
         plugin_py=ctx.get("plugin_py") or "")
+
+
+def purge_plugin_audio(plugin_path, cid):
+    """清掉插件为这一场留下的音频中间产物（chunk.wav / recog_*.wav / *.8k.pcm）。
+
+    插件没有「用完即删」的开关，且它的工作目录会被复用（feat/ 与 recog_cache.json
+    是下次提速用的），所以只删音频，不动缓存。实测每场约 49 个文件、24MB；
+    两小时的老场次堆积到 552MB。删除策略见 songcut.purge_audio。
+    """
+    base = os.path.dirname(os.path.abspath(plugin_path or ""))
+    d = os.path.join(base, "songcut_fix_work", str(cid))
+    if not plugin_path or not os.path.isdir(d):
+        return 0, 0
+    try:
+        files = [os.path.join(d, f) for f in os.listdir(d)
+                 if f.endswith(".wav") or f.endswith(".pcm")]
+    except OSError:
+        return 0, 0
+    return songcut.purge_audio(files)
 
 
 def _overlap(a0, a1, b0, b1):
@@ -77,7 +97,10 @@ def run_engine(ctx):
     t_start = time.time()
     engine = (ctx.get("engine") or "ocr").lower()
     if engine == "plugin":
-        return _run(ctx, "plugin")
+        try:
+            return _run(ctx, "plugin")
+        finally:
+            purge_plugin_audio(ctx.get("plugin") or "", ctx.get("cid"))
 
     try:
         r = _run(ctx, "ocr")
@@ -86,7 +109,10 @@ def run_engine(ctx):
         # 有插件就改用插件（它靠音频指纹，不需要歌名条），否则把原错误抛给界面。
         if not _plugin_ready(ctx):
             raise
-        r = _run(ctx, "plugin")
+        try:
+            r = _run(ctx, "plugin")
+        finally:
+            purge_plugin_audio(ctx.get("plugin") or "", ctx.get("cid"))
         r["fallbackFrom"] = "ocr"
         r["fallbackWhy"] = "画面里没有歌名条，已改用插件（音频指纹）"
 
@@ -95,9 +121,13 @@ def run_engine(ctx):
     if unnamed and _plugin_ready(ctx):
         try:
             py = songcut.find_plugin_python(ctx.get("plugin_py") or "")
-            psongs, meta = songcut.run_plugin(
-                ctx["plugin"], py, ctx["bvid"], str(ctx["cid"]), recognize=True,
-                on_phase=(lambda ph: ctx["progress"](ph, 0.9)) if ctx.get("progress") else None)
+            try:
+                psongs, meta = songcut.run_plugin(
+                    ctx["plugin"], py, ctx["bvid"], str(ctx["cid"]), recognize=True,
+                    on_phase=(lambda ph: ctx["progress"](ph, 0.9)) if ctx.get("progress") else None)
+            finally:
+                # 补名只用到它给的歌名，音频用完即清（与整场走插件时同一套）
+                purge_plugin_audio(ctx["plugin"], ctx["cid"])
             r["nameFill"] = fill_names(r.get("songs") or [], psongs)
             r["fillMeta"] = {"elapsed": meta.get("elapsed") or 0,
                              "recog": meta.get("recog") or ""}
