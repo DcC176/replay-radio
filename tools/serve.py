@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.67"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.68"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -3256,6 +3256,7 @@ REC_LOCK = threading.Lock()
 RC_RT = {}       # room -> 运行态（内存，不落盘）
 RC_PROC = {}     # room -> Popen
 RC_DM = {}       # room -> {"stop": Event, "thread": Thread, "xml": path}
+RC_ERRF = {}     # room -> ffmpeg stderr 文件句柄（写 <输出>.ffmpeg.log，进程结束时关）
 RC_LOG = []      # [{t, room, name, msg, lv}]
 RC_LOOP = {"thread": None}
 RC_EXITING = [0.0]      # >0 = 页面已关闭、正在等录制收尾（此时不再开新录制）
@@ -4330,6 +4331,16 @@ def _rc_qn(doc):
     return doc["settings"].get("qn") or RC_QN
 
 
+def _rc_close_errf(room):
+    """关掉这一路 ffmpeg 的 stderr 文件。进程可能已经被 tick 清掉，所以按 room 查。"""
+    f = RC_ERRF.pop(str(room), None)
+    if f is not None:
+        try:
+            f.close()
+        except Exception:
+            pass
+
+
 def _rc_kill(room, why="", rotate=False):
     """停掉这一路的 ffmpeg。
 
@@ -4342,6 +4353,7 @@ def _rc_kill(room, why="", rotate=False):
     """
     room = str(room)
     p = RC_PROC.pop(room, None)
+    _rc_close_errf(room)
     rt = _rc_rt(room)
     _rc_dm_stop(room, 2.0)
     if p is not None:
@@ -4422,15 +4434,31 @@ def _rc_launch(doc, r):
             extra += ["-fflags", "+genpts+discardcorrupt"]
         if st["repairGlitch"]:
             extra += ["-err_detect", "ignore_err"]
-    cmd = [ff, "-hide_banner", "-loglevel", "error"] + extra + [
+    # 日志级别提到 info 且**写进文件**：录出 0 KB 时唯一能看的就是 ffmpeg 自己的
+    # 一句话（-138 / TLS reset / 404），以前 stderr 直接 DEVNULL，等于把证据扔了。
+    # 写在输出旁边（<输出>.ffmpeg.log），和录制文件同进同出。
+    logp = out + ".ffmpeg.log"
+    try:
+        errf = open(logp, "wb")
+    except OSError:
+        errf = None
+    cmd = [ff, "-hide_banner", "-loglevel", "info"] + extra + [
            # 断线自动重连：B 站 FLV 拉流偶尔会断，ffmpeg 自己接得上就不用重启进程
            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
            "-headers", hdr,
            "-i", play["url"], "-c", "copy", "-f", "flv", "-y", out]
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL,
+                             stderr=errf if errf is not None else subprocess.DEVNULL)
+    except Exception:
+        if errf is not None:
+            errf.close()
+        raise
     with REC_LOCK:
         RC_PROC[room] = p
+        if errf is not None:
+            RC_ERRF[room] = errf
     rt.update(state="recording", since=now, file=out, bytes=0, error="", pid=p.pid,
               next=0, living=True, segNo=seg_no, liveTitle=info.get("title") or "",
               title=info.get("title") or rt.get("title"), area=info.get("area") or "",
@@ -4517,6 +4545,7 @@ def _rc_tick():
                         pass
                 continue
             RC_PROC.pop(room, None)
+            _rc_close_errf(room)
             live_n = max(0, live_n - 1)
             rc = p.returncode
             # 流不稳的直播间会「连上—断—再连」，每次只落几百 KB。若不退避，
@@ -4534,8 +4563,11 @@ def _rc_tick():
             back = min(90, 6 * max(1, int(rt.get("tinyN") or 0)))
             rt.update(state="waiting" if r["enabled"] else "idle", pid=0, since=0)
             rt["next"] = now + back
-            _rc_log("录制进程结束（退出码 %s，%.0f KB）%s" % (
-                rc, got / 1024.0, "，%d 秒后重试" % back if r["enabled"] else ""),
+            _rc_log("录制进程结束（退出码 %s，%.0f KB）%s%s" % (
+                rc, got / 1024.0, "，%d 秒后重试" % back if r["enabled"] else "",
+                # 非零退出 / 空文件时把日志路径一并给出，用户不用自己翻目录
+                ("；ffmpeg 日志：" + (rt.get("file") or "") + ".ffmpeg.log")
+                if (rc or got < 1024 * 1024) else ""),
                 room, r.get("name"), "warn" if rc or got < 1024 * 1024 else "info")
             _rc_webhook(doc, "SessionEnded", {
                 "RoomId": int(room) if room.isdigit() else 0,
@@ -6089,6 +6121,25 @@ _LIVE_URL_FAIL = {}            # room -> (ts, msg)
 LIVE_URL_FAIL_TTL = 30.0
 
 
+def _live_flv_ok(url, room, timeout=6.0):
+    """这个 CDN 节点到底能不能拉？只读 FLV 头（3 字节）就断。
+
+    为什么不直接信任 durl[0]：playUrl 会按地区和调度给若干节点，**顺序不代表可用性**。
+    实测（2026-12-14，房间 23556784 / 462）第一个节点 cn-jsnj-fx-02-0X 对这两个房间
+    TLS 一律被重置（ffmpeg 退出码 -10054 / 3221225786），而同一份 durl 里的
+    d1--cn-gotcha0Xb 直连正常 —— 只取 durl[0] 的结果就是永远录出 0 KB、每 6 秒重试一次。
+    """
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA,
+            "Referer": "https://live.bilibili.com/%s" % room,
+            "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read(3) == b"FLV"
+    except Exception:
+        return False
+
+
 def live_play_url(room, qn):
     """取直播 FLV 地址（room/v1/Room/playUrl，不需要签名）。
 
@@ -6118,9 +6169,21 @@ def live_play_url(room, qn):
         if d.get("code") != 0:
             raise RuntimeError("B 站返回 code=%s" % d.get("code"))
         data = d.get("data") or {}
-        media = ((data.get("durl") or [{}])[0]).get("url") or ""
-        if not media:
+        # 收集**全部**节点（去重），再挑第一个能读 FLV 头的 —— 见 _live_flv_ok 的实测。
+        urls = []
+        for dd in (data.get("durl") or []):
+            u = dd.get("url") if isinstance(dd, dict) else None
+            if u and u not in urls:
+                urls.append(u)
+        if not urls:
             raise RuntimeError("没有取到直播流地址（可能刚下播）")
+        media = urls[0]
+        for u in urls:
+            if _live_flv_ok(u, room):
+                media = u
+                break
+        # 全都不通也照样返回第一个：让 ffmpeg 自己报出真实原因，
+        # 这里不提前判死（有些节点只允许 ffmpeg 的 UA/握手指纹）。
     except Exception as e:
         _LIVE_URL_FAIL[room] = (time.time(), str(e)[:60])
         if stale:
@@ -6128,7 +6191,7 @@ def live_play_url(room, qn):
             old["stale"] = True
             return old
         raise
-    c = {"at": now, "qn": qn, "url": media,
+    c = {"at": now, "qn": qn, "url": media, "urls": urls,
          "current_qn": data.get("current_qn") or qn,
          "qualities": [{"qn": q["qn"], "desc": q["desc"]}
                        for q in (data.get("quality_description") or [])]}
