@@ -2819,6 +2819,8 @@ body.view-dd .status-dock { display: none; }
   display: flex;
   gap: 9px;
   padding: 8px;
+  cursor: pointer;          /* 整条可点=站内播放（v1.9.70） */
+  align-items: center;
   border-radius: 9px;
   text-decoration: none;
   color: inherit;
@@ -2828,8 +2830,11 @@ body.view-dd .status-dock { display: none; }
 
 .status-item:hover { background: var(--panel-2); border-color: var(--line); }
 
-/* B 站已不可见的那一条：留在列表里备查，但点不动（href 已撤） */
-.status-item.is-gone { opacity: .5; pointer-events: none; }
+/* 条目的点击=站内播放（v1.9.70 起整条是 div），补一个键盘焦点框 */
+.status-item:focus-visible { outline: 2px solid var(--accent, #4b8); outline-offset: 1px; }
+
+/* B 站那边已不可见：只做视觉弱化，**仍可点**（本站照常播这一期） */
+.status-item.is-gone { opacity: .55; }
 
 .status-item-thumb {
   flex: 0 0 68px;

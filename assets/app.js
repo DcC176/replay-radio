@@ -6191,11 +6191,11 @@
         + '<div class="status-block-h">最新回放</div>';
       recent.forEach(function (p) {
         var isNew = seen > 0 && p.pubdate > seen;
-        /* 这条**保持外部链接**：整条点击在浏览器新标签页打开 B 站原稿。
-           唯一的加固是「点了不要落到 404」：面板打开时会校验这几期在 B 站还可见否，
-           已不可见的条目撤掉 href（点不动）、置灰、小字写明 —— 仍保留在列表里备查。 */
-        html += '<a class="status-item" data-bvid="' + esc(p.bvid) + '"'
-          + ' href="' + esc(videoUrl(p)) + '" target="_blank" rel="noopener">'
+        /* 整条点击 = **在本站播这一期**（v1.9.70 按用户要求回到这个形态）。
+           bvid 就在清单里，站内播放不依赖 B 站那边还能不能打开；
+           面板打开时仍会校验一次可见性，失效的只置灰 + 说明，不影响站内播放。 */
+        html += '<div class="status-item" data-bvid="' + esc(p.bvid) + '" role="button" tabindex="0"'
+          + ' title="在本站播放这一期">'
           + '<img class="status-item-thumb" src="' + esc(thumbSrc(p, '240w_150h_1c.webp')) + '" alt="" '
           + 'loading="lazy">'
           + '<div class="status-item-main">'
@@ -6203,7 +6203,7 @@
           + (isNew ? '<span class="status-new">新</span>' : '') + '</div>'
           + '<div class="status-item-meta">' + esc(p.category) + ' · '
           + esc(relDay(p.pubdate)) + ' · ' + len2(p) + '</div>'
-          + '</div></a>';
+          + '</div></div>';
       });
       html += '</div>';
     }
@@ -6233,23 +6233,31 @@
     el.statusFabDot.hidden = !(hasNewContent() || living);
   }
 
-  /* 回放地址统一成 B 站标准形态：`https://www.bilibili.com/video/<BV号>/`
-     —— 带尾斜杠，与 B 站自己跳转后的地址、以及分享链接的路径部分完全一致
-     （分享链接多出来的 `?vd_source=` 只是来源追踪参数，B 站不要求它，见 v1.9.69 实测）。
-     **不直接信清单里存的 url**：缓存可能是旧格式，且 bvid 是权威的、url 是派生的。 */
-  function videoUrl(p) {
-    var bv = (p && p.bvid) || '';
-    if (/^BV[0-9A-Za-z]{10}$/.test(bv)) {
-      return 'https://www.bilibili.com/video/' + bv + '/';
-    }
-    return (p && p.url) || '';
-  }
-
-  /* 「最新回放」是**外部链接**（新标签页开 B 站原稿）。
-     这里只做一件事：先问 B 站这几期还打不打得开，失效的把 href 撤掉并置灰 ——
-     否则 UP 删稿/转私有的人一点就是「视频不见了」，看起来像我们给错了链接。 */
+  /* 「最新回放」条目：整条点击 = 站内播这一期（点之前先收起面板）。
+     顺带问一次 B 站这几期还可见否 —— 失效的只置灰并在小字里说明，
+     **不影响站内播放**（站内播的是我们自己取的流，不依赖那条外链）。 */
   function bindStatusItems(list) {
     if (!el.statusBody) return;
+    var items = el.statusBody.querySelectorAll('.status-item[data-bvid]');
+    [].forEach.call(items, function (it) {
+      var go = function (e) {
+        var bvid = it.getAttribute('data-bvid');
+        if (!bvid) return;
+        e && e.preventDefault && e.preventDefault();
+        statusClose();
+        /* 在歌单 / 直播间 / 监控室 / 设置页点它时，播放器是别人的（applyPlayer 会 return），
+           所以先切回回放页、并让地址栏跟上（否则刷新又回到原板块）。 */
+        if (state.view !== 'live') {
+          try { if (location.hash !== '#/live') location.hash = '#/live'; } catch (e2) { /* 忽略 */ }
+          if (typeof setView === 'function') setView('live');
+        }
+        playProgram(bvid);
+      };
+      it.addEventListener('click', go);
+      it.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') go(e);
+      });
+    });
     var bvs = (list || []).map(function (p) { return p.bvid; }).filter(Boolean);
     if (!bvs.length) return;
     fetch('/api/video/alive?bvids=' + encodeURIComponent(bvs.join(',')))
@@ -6271,11 +6279,11 @@
             return;
           }
           it.classList.add('is-gone');
-          it.removeAttribute('href');         // 点了也不会再跳 404
-          it.removeAttribute('target');
-          it.title = '这一期在 B 站已不可见';
+          it.title = '这一期在 B 站已不可见，仍可在本站播放';
           var meta = it.querySelector('.status-item-meta');
-          if (meta) meta.textContent += ' · B 站已不可见';
+          if (meta && meta.textContent.indexOf('已不可见') < 0) {
+            meta.textContent += ' · B 站已不可见';
+          }
         });
       })
       .catch(function () { /* 校验失败不影响外链本身 */ });
