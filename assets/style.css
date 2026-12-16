@@ -3425,8 +3425,8 @@ body.view-broadcast #live-send-card { flex: 0 0 auto; }
 .key-combo.recording { color: var(--on-red); border-color: var(--red); background: color-mix(in srgb, var(--red) 18%, transparent); }
 .key-del {
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: 32px;             /* 与同一行的 .key-combo 同高（实测 28 vs 32） */
+  height: 32px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: transparent;
@@ -4037,7 +4037,9 @@ body.view-multi .col-right { display: none; }
   font-size: 11px;
   outline: none;
 }
-.ms-vol { width: 64px; accent-color: var(--red); }
+/* 和同一行的 .ms-qn / .ms-btn 同高。⚠️ range 有 UA 默认的上下 2px margin，
+   会把 .ms-btns（flex stretch）整行撑到 29px → margin 必须清零 */
+.ms-vol { width: 64px; height: 25px; margin: 0; accent-color: var(--red); }
 
 /* 下拉真正被「看到」的是展开后的那一层，只设 select 自身不够：
    给 option 明确写上底色与字色，两套主题都能看清（配上面的 color-scheme）。 */

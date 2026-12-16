@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.71"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.72"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -12180,6 +12180,11 @@ def api_video_alive(bvids):
             for bv, st in ex.map(one, todo):
                 _VIDEO_ALIVE[bv] = (now, st)
                 out[bv] = st
+    # 键是 bvid：每次开面板最多问 3 条，长跑会一直涨 —— 超过 512 条就按时间淘汰到 400
+    if len(_VIDEO_ALIVE) > 512:
+        drop = sorted(_VIDEO_ALIVE.items(), key=lambda kv: kv[1][0])[:len(_VIDEO_ALIVE) - 400]
+        for k, _v in drop:
+            _VIDEO_ALIVE.pop(k, None)
     return 200, {"ok": True, "status": out}
 
 
