@@ -1,10 +1,10 @@
 {
-  "version": "1.9.70",
-  "name": "ReplayRadio-v1.9.70.exe",
-  "size": 57612013,
-  "sha256": "12a5c505aa11e756d9c72e77c9663c33dc5b2d4580dd9cad313105a64b249a31",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.70/ReplayRadio-v1.9.70.exe",
-  "published": "2026-12-14T16:18:33Z",
-  "notes": "最新回放改为站内播放不再遇 404；开播状态与录制更稳定；歌切临时音频用完即清",
+  "version": "1.9.72",
+  "name": "ReplayRadio-v1.9.72.exe",
+  "size": 57616270,
+  "sha256": "72621ceae9ac09fc0584f0998364433dc7b395097605a7bacb7278589b02e3f3",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.72/ReplayRadio-v1.9.72.exe",
+  "published": "2026-12-16T06:40:11Z",
+  "notes": "监控室同步直播对齐更容易、时差更大且不再假装修好；界面控件对齐；长时间开着更稳",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
