@@ -13173,7 +13173,9 @@
         过大」报错，也不要乱调播放速度。
      ⚠️ 只在监控室格子上工作：视频是同源 MediaSource，canvas 不会被跨域污染。 */
   var MSYNC = { a: '', b: '', timer: 0, cadence: 0.4, sa: [], sb: [],
-                state: 'idle', offset: 0 };
+                state: 'idle', offset: 0, reconnects: 0, wait: 0 };
+  var MSYNC_NEED = 44;      // 采样帧数（0.4s 一帧 ≈ 18 秒）：决定可搜多大时差
+  var MSYNC_MAXSH = 24;     // 滑窗 ±24 帧 ≈ ±9.6 秒（重叠须 ≥ 20 帧）
 
   function msyncCell(id) {
     if (!id) return null;
@@ -13181,7 +13183,7 @@
     if (!el) return null;
     var v = el.querySelector('video');
     var nm = el.querySelector('.ms-bar .ms-name');
-    return v ? { id: id, v: v, name: nm ? nm.textContent : id } : null;
+    return v ? { id: id, el: el, v: v, name: nm ? nm.textContent : id } : null;
   }
 
   function msyncList() {
@@ -13246,32 +13248,50 @@
     return bits;
   }
 
-  function msyncDist(a, b) {
-    var n = 0;
-    for (var i = 0; i < 144; i++) if (a[i] !== b[i]) n++;
-    return n / 144;
+  /* 某位移下的「画面距离」：**先按块跨时间求平均，再对 144 个块取 35% 分位**。
+     为什么不是逐帧等权平均：两路最常见的差异是**局部覆盖**（画中画 / 弹幕层 / 水印 /
+     台标盖住一块）—— 这些块两路永远不同（距离 ~0.5），等权平均会被它们拉到 0.4+，
+     旧算法在这里直接判「画面差异过大」（离线模拟：40% 块被覆盖时旧法 0/200 识别）。
+     按块聚合后，只要 ≥65% 的块是同一画面，35% 分位就落在「共有块」上（新法 200/200）。
+     另外它不会像「逐帧截尾」那样把稀疏的真实变化抹平（试过，会产生假峰）。 */
+  function msyncScore(sa, sb, sh) {
+    var per = new Float32Array(144), n = 0;
+    for (var i = 0; i < sa.length; i++) {
+      var j = i + sh;
+      if (j < 0 || j >= sb.length) continue;
+      n++;
+      var a = sa[i], b = sb[j];
+      for (var k = 0; k < 144; k++) if (a[k] !== b[k]) per[k]++;
+    }
+    if (!n) return null;
+    for (var k2 = 0; k2 < 144; k2++) per[k2] /= n;
+    per.sort();
+    return per[Math.floor(144 * 0.35)];
   }
 
   /* 在两串指纹上找最佳位移（单位：采样点）。shift>0 表示「跟随路比基准路慢」。 */
   function msyncMatch(sa, sb) {
     var scores = [];
-    for (var sh = -20; sh <= 20; sh++) {
-      var n = 0, d = 0;
+    for (var sh = -MSYNC_MAXSH; sh <= MSYNC_MAXSH; sh++) {
+      var n = 0;
       for (var i = 0; i < sa.length; i++) {
         var j = i + sh;
-        if (j < 0 || j >= sb.length) continue;
-        d += msyncDist(sa[i], sb[j]);
-        n++;
+        if (j >= 0 && j < sb.length) n++;
       }
-      if (n >= 16) scores.push({ sh: sh, score: d / n });
+      if (n < 20) continue;                 // 重叠太少的分位估计不稳
+      var sc = msyncScore(sa, sb, sh);
+      if (sc != null) scores.push({ sh: sh, score: sc });
     }
     if (!scores.length) return null;
     scores.sort(function (x, y) { return x.score - y.score; });
     var best = scores[0], rival = null;
     for (var k = 1; k < scores.length; k++) {
-      if (Math.abs(scores[k].sh - best.sh) >= 3) { rival = scores[k]; break; }
+      if (Math.abs(scores[k].sh - best.sh) >= 4) { rival = scores[k]; break; }
     }
+    /* 主峰与次峰都贴在 0 附近（画面完全没在变）：位置分不出来，
+       conf 必须是 0 —— 否则 0/1e-6 会算出 conf=1，把「静止」误报成「已同步」。 */
     var conf = rival ? Math.max(0, 1 - best.score / Math.max(rival.score, 1e-6)) : 0;
+    if (best.score < 0.02 && (!rival || rival.score < 0.02)) conf = 0;
     return { shift: best.sh, score: best.score, conf: conf };
   }
 
@@ -13310,6 +13330,7 @@
 
   function msyncStop() {
     if (MSYNC.timer) { clearTimeout(MSYNC.timer); clearInterval(MSYNC.timer); MSYNC.timer = 0; }
+    if (MSYNC.wait) { clearInterval(MSYNC.wait); MSYNC.wait = 0; }
     var a = msyncCell(MSYNC.a), b = msyncCell(MSYNC.b);
     [a, b].forEach(function (c) {
       if (c) { try { c.v.playbackRate = 1; } catch (e) { /* 忽略 */ } }
@@ -13320,15 +13341,65 @@
     if (stop) stop.hidden = true;
   }
 
+  /* 重连落后的一路之后，等它真的出画面（readyState>=2 且没暂停）再续测；最多等 20 秒。 */
+  function msyncWaitReady(id, cb) {
+    var t0 = Date.now(), done = false;
+    if (MSYNC.wait) { clearInterval(MSYNC.wait); MSYNC.wait = 0; }
+    function fin(ok) {
+      if (done) return;
+      done = true;
+      if (MSYNC.wait) { clearInterval(MSYNC.wait); MSYNC.wait = 0; }
+      cb(ok);
+    }
+    MSYNC.wait = setInterval(function () {
+      var c = msyncCell(id);
+      if (state.view !== 'multi' || !c) { fin(false); return; }
+      if (c.v.readyState >= 2 && !c.v.paused && Date.now() - t0 > 800) fin(true);
+      else if (Date.now() - t0 > 20000) fin(false);
+    }, 300);
+  }
+
+  /* 这一串指纹是不是「几乎没动」（相邻帧差异块 ≤8 个占 85% 以上）—— 卡顿/静态画面。
+     这种序列里所有位移都差不多，硬算只会给出随机结果。 */
+  function msyncNearlyStill(seq) {
+    if (seq.length < 5) return false;
+    var same = 0;
+    for (var i = 1; i < seq.length; i++) {
+      var d = 0;
+      for (var k = 0; k < 144; k++) {
+        if (seq[i][k] !== seq[i - 1][k]) { d++; if (d > 8) break; }
+      }
+      if (d <= 8) same++;
+    }
+    return same >= (seq.length - 1) * 0.85;
+  }
+
   function msyncCompute(A, B) {
+    /* 「画面几乎没动」要在算位移**之前**拦掉：那时所有位移的距离都是 0，
+       算出来会是 sh=0 → 被判「已同步」，其实只是分不清。 */
+    if (msyncNearlyStill(MSYNC.sa) || msyncNearlyStill(MSYNC.sb)) {
+      MSYNC.state = 'idle';
+      msyncBar(1);
+      msyncState('画面没在动');
+      msyncNote('有一路画面几乎没动（卡住 / 还在缓冲 / 静态画面），画面比对用不了。'
+        + '点一下那一格重连，等画面动起来再点「开始对齐」。');
+      return;
+    }
     var r = msyncMatch(MSYNC.sa, MSYNC.sb);
     if (!r || r.score > 0.36 || r.conf < 0.12) {
       MSYNC.state = 'idle';
       msyncBar(1);
       var similar = r ? Math.round((1 - r.score) * 100) : 0;
       msyncState('算不出可靠时差');
-      msyncNote('两路画面差异过大（最高相似度 ' + similar + '%），无法自动对齐。'
-        + '可以点「跟随提前 / 延后」手动微调，或换两路画面更接近的直播。');
+      /* 两路都很静（所有位移都一样）时分位数≈0、conf 也低 —— 那是「没东西可对」，
+         不是「差异大」；提示要分开写，否则用户只会反复重试同一件没用的事。 */
+      if (r && r.score < 0.02) {
+        msyncNote('两路画面几乎没在变（或只有很小一块在动），分不清该对到哪一秒。'
+          + '等画面动起来（切镜头 / 有人走动）再点「开始对齐」。');
+      } else {
+        msyncNote('两路画面差异过大（最高相似度 ' + similar + '%），无法自动对齐。'
+          + '可以点「跟随提前 / 延后」手动微调，或换两路画面更接近的直播。');
+      }
       return;
     }
     var offset = r.shift * MSYNC.cadence;          // >0：跟随路落后
@@ -13341,10 +13412,42 @@
         + Math.round((1 - r.score) * 100) + '%）。');
       return;
     }
-    var target = offset > 0 ? B : A;               // 落后的是谁就加速谁
+    var target = offset > 0 ? B : A;               // 落后的是谁就动谁
     var secs = Math.abs(offset);
+    /* 追赶策略：
+       · ≤2.5 秒：把落后的一路临时加速 1.15× 追回来（耗它的缓冲，够用）。
+       · >2.5 秒：**重连落后的一路** —— 直播流没有「跳到某秒」的接口，重连就是
+         从最新画面重新起播，时差直接归零；随后自动再采一轮复核。
+         只自动重连一次，避免来回抖动。
+       旧版把追赶时长硬截在 25 秒（1.15× 最多追 3.75 秒）却照样报「已对齐」，
+       时差稍大就永远对不上 —— 这是「同步率」低的主因。 */
+    if (secs > 2.5 && !MSYNC.reconnects) {
+      var c0 = msyncCell(target.id);
+      if (c0 && c0.el && c0.el._s && typeof startMultiCell === 'function') {
+        MSYNC.reconnects = 1;
+        MSYNC.state = 'trim';
+        msyncState('重连中');
+        msyncBar(0.3);
+        msyncNote('「' + target.name + '」落后约 ' + secs.toFixed(1) + ' 秒 —— 加速追不上（会耗干它的缓冲）。'
+          + '正在重新连接它回到最新画面，连上后自动再测一次…');
+        try { startMultiCell(c0.el._s, c0.el, c0.el._src || {}); } catch (e) { /* 挂了就落到后面的加速分支 */ }
+        msyncWaitReady(target.id, function (ok) {
+          if (!ok) {
+            MSYNC.state = 'idle';
+            msyncState('重连超时');
+            msyncNote('「' + target.name + '」重连后没出画面：点一下那一格重连，等画面出来再点「开始对齐」。');
+            return;
+          }
+          MSYNC.state = 'idle';
+          setTimeout(function () { if (state.view === 'multi') msyncRun(true); }, 1500);
+        });
+        return;
+      }
+    }
     var rate = 1.15;
-    var ms = Math.min(25000, Math.max(900, secs / (rate - 1) * 1000));
+    var needMs = secs / (rate - 1) * 1000;
+    var ms = Math.min(60000, Math.max(900, needMs));
+    var reach = Math.min(secs, ms / 1000 * (rate - 1));
     MSYNC.state = 'trim';
     msyncState('正在追赶');
     msyncNote('「' + target.name + '」落后约 ' + secs.toFixed(1) + ' 秒，'
@@ -13352,12 +13455,18 @@
     msyncBar(0.55);
     msyncRate(target, rate, ms, function () {
       msyncState('已对齐');
-      msyncNote('已对齐：「' + target.name + '」追回 ' + secs.toFixed(1)
-        + ' 秒。再点一次「开始对齐」可以复核残余时差。');
+      if (reach + 0.25 < secs) {
+        msyncNote('已追 ' + reach.toFixed(1) + ' 秒，「' + target.name + '」大约还落后 '
+          + (secs - reach).toFixed(1) + ' 秒（一次最多追 60 秒）。再点一次「开始对齐」继续。');
+      } else {
+        msyncNote('已对齐：「' + target.name + '」追回 ' + secs.toFixed(1)
+          + ' 秒。再点一次「开始对齐」可以复核残余时差。');
+      }
     });
   }
 
-  function msyncRun() {
+  function msyncRun(auto) {
+    if (!auto) MSYNC.reconnects = 0;               // 用户手动点 = 新的一轮，重连次数清零
     if (MSYNC.state !== 'idle') { msyncStop(); return; }
     if (msyncList().length < 2) {
       msyncNote('画面墙上至少要两路：先在左侧列表里再加一路。');
@@ -13376,8 +13485,8 @@
     MSYNC.state = 'sampling';
     msyncState('采样中');
     msyncBar(0);
-    msyncNote('正在比对两路画面…（约 13 秒，期间请不要切换画质或点卡片重连）');
-    var need = 32, ticks = 0, last = 0;
+    msyncNote('正在比对两路画面…（约 ' + Math.round(MSYNC_NEED * 0.4) + ' 秒，期间请不要切换画质或点卡片重连）');
+    var need = MSYNC_NEED, ticks = 0, last = 0;
     var stop = document.getElementById('msync-stop');
     if (stop) stop.hidden = false;
     MSYNC.timer = setInterval(function () {
@@ -13402,7 +13511,7 @@
         MSYNC.timer = 0;
         if (stop) stop.hidden = true;
         msyncCompute(A, B);
-      } else if (ticks > need * 5) {
+      } else if (ticks > need * 3) {
         clearInterval(MSYNC.timer);
         MSYNC.timer = 0;
         if (stop) stop.hidden = true;
@@ -13436,7 +13545,8 @@
   /* 只用于验收的钩子：带 ?msync_debug=1 时把纯函数暴露出来，
      好在无头浏览器里喂合成指纹验证「位移 → 秒数」这一步算得对（不影响正常使用）。 */
   if (location.search.indexOf('msync_debug') >= 0) {
-    window.__msync = { hash: msyncHash, dist: msyncDist, match: msyncMatch };
+    window.__msync = { hash: msyncHash, score: msyncScore, match: msyncMatch,
+                       compute: msyncCompute, nearly: msyncNearlyStill, state: MSYNC };
   }
 
   function bindMultiSync() {
@@ -13452,7 +13562,8 @@
       if (open) {
         msyncState('选两路，自动算时差');
         msyncBar(0);
-        msyncNote('对两路画面采样比对，估算差了几秒，再把慢的一路临时加速追上去。');
+        msyncNote('对两路画面采样比对，估算差了几秒；差得少就临时加速追上去，'
+          + '差得多（>2.5 秒）就重连落后那一路回到最新画面，再自动复核一次。');
         msyncFillSelects();          // 放在最后：路数不足时由它把提示覆盖成「至少两路」
       }
     });
@@ -13467,7 +13578,7 @@
     if (sa) sa.addEventListener('change', function () { MSYNC.a = sa.value; });
     if (sb) sb.addEventListener('change', function () { MSYNC.b = sb.value; });
     var run = document.getElementById('msync-run');
-    if (run) run.addEventListener('click', msyncRun);
+    if (run) run.addEventListener('click', function () { msyncRun(false); });
     var stop = document.getElementById('msync-stop');
     if (stop) stop.addEventListener('click', msyncStop);
     var earlier = document.getElementById('msync-earlier');
