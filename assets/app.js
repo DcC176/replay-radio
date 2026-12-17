@@ -8481,6 +8481,37 @@
          走 volPersist 已经把 state 同步了，这里补 UI。 */
       if (el.btnMutedef) syncSound();
     });
+
+    /* ---- 点画面 = 播放/暂停（v1.9.73，按 B 站播放器习惯；回放与直播间共用这个播放器） ----
+       控制条、浮层（画质/分P/设置/音量）、顶部标题栏、离线横幅、加载提示、
+       音乐播放器视图都不算 —— 不排除的话点控件会「顺手暂停」。 */
+    el.playerBox.addEventListener('click', function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return;
+      if (t.closest('#pv-ctrl, .pv-pop, .pv-top, #offline-banner, #pv-wait, #pv-toast, #pl-player')) return;
+      if (window.getSelection && String(window.getSelection())) return;   // 正在划选文字
+      if (!el.player || !el.player.src) return;
+      if (el.player.paused) {
+        var pr = el.player.play();
+        if (pr && pr.catch) pr.catch(function () {});
+      } else {
+        el.player.pause();
+      }
+    });
+
+    /* ---- 宽屏（网页全屏）/ 原生全屏下：滚轮上下调音量（每格 5%） ----
+       普通布局不拦滚轮（那是滚页面用的，拦了页面就滚不动）。改完 volume 会触发
+       volumechange → 同步 ctrlVol / set-vol 并持久化，这里只补一句话提示。 */
+    el.playerBox.addEventListener('wheel', function (e) {
+      if (!el.player || !el.player.src) return;
+      if (!(document.body.classList.contains('theater') || document.fullscreenElement)) return;
+      e.preventDefault();
+      var v = Math.round((el.player.volume + (e.deltaY < 0 ? 0.05 : -0.05)) * 100) / 100;
+      v = Math.max(0, Math.min(1, v));
+      el.player.volume = v;
+      el.player.muted = v === 0;
+      pvToast('音量 ' + Math.round(v * 100) + '%');
+    }, { passive: false });
     el.player.addEventListener('loadedmetadata', function () {
       if (isFinite(el.player.duration)) el.ctrlDur.textContent = fmtClock(el.player.duration);
     });
@@ -12145,10 +12176,11 @@
     return '<div class="ms-bar">'
       + '<span class="ms-tag" style="background:' + esc(accent) + '">' + esc(tag) + '</span>'
       + '<span class="ms-name">' + esc(name) + '</span>'
-      + '<span class="ms-state" data-role="state" title="点卡片可只重连这一路">—</span>'
+      /* 音量条在**左**（名字后、状态前）：B 站直播页的排法；v1.9.73 起从右侧按钮组挪过来 */
+      + '<input class="ms-vol" data-act="vol" type="range" min="0" max="100" value="0" title="这一路的音量">'
+      + '<span class="ms-state" data-role="state" title="双击卡片可只重连这一路">—</span>'
       + '<span class="ms-btns">'
       + '<select class="ms-qn" data-act="qn" title="这一路的画质"></select>'
-      + '<input class="ms-vol" data-act="vol" type="range" min="0" max="100" value="0" title="这一路的音量">'
       // 图标按钮必须有 aria-label：只有 title 时读屏器只会念出 emoji 本身
       + '<button class="ms-btn" data-act="solo" type="button" aria-label="只开这一路的声音"'
       + ' aria-pressed="false" title="只开这一路的声音">🔇</button>'
@@ -12205,7 +12237,7 @@
     /* 音量回填必须在这里：新建的格子是 `muted` + 滑杆 0，不读存档就等于把用户调好的
        音量清零（刷新开播状态 / 刷新网页都会重建格子）；单路重连也走这条路。 */
     msVolApply(cell);
-    /* 代次：同一个格子可能被重启多次（换画质、点卡片重连、看门狗重连），
+    /* 代次：同一个格子可能被重启多次（换画质、双击卡片重连、看门狗重连），
        每次重启都挂一只看门狗 —— 旧的那只必须能认出自己过期了，
        否则几只狗同时咬同一格，会各自销毁对方刚建好的 player。 */
     cell._gen = (cell._gen || 0) + 1;
@@ -12298,8 +12330,8 @@
         } else {
           var manual = cell._manual;      // 手动重连失败 → 文案要说清楚「再点一次卡片」
           cell._manual = false;
-          offline(manual ? '重连失败，点卡片再试'
-                         : '连接中断，点卡片或「刷新开播状态」重试');
+          offline(manual ? '重连失败，双击卡片再试'
+                         : '连接中断，双击卡片或「刷新开播状态」重试');
         }
       });
       /* 键取「格子的 DOM id」而不是 s.id：关注源的数据里根本没有 id 字段
@@ -12323,7 +12355,7 @@
        绝对位置（比如看了半小时 = 1800），新流要再放半小时才能超过它 ——
        中间每 12 秒判一次「没前进」，连判 6 次就锁死在「画面已停止」，
        而画面其实一直在正常播。实测（1600×900，播 40 秒后人为定住）：
-       重连后 t 从 0 一路涨到 30，文案仍停在「画面已停止」，只能点卡片才恢复。
+       重连后 t 从 0 一路涨到 30，文案仍停在「画面已停止」，只能双击卡片才恢复。
        现在：connect() 里复位 lastT/lastProgress/loadedAt；装载期（readyState<2）
        给 20 秒预算；时间轴回退（< lastT-1，被追帧拉回或换了媒体）也按重新计时。 */
     var dog = setInterval(function () {
@@ -12351,7 +12383,7 @@
         return;                                      // 下一轮还不动就按卡死处理
       }
       lastProgress = Date.now();
-      if (++stallN > 5) { offline('画面已停止，点卡片或「刷新开播状态」重试'); return; }
+      if (++stallN > 5) { offline('画面已停止，双击卡片或「刷新开播状态」重试'); return; }
       var dead = cell._p;
       if (dead) {
         try { dead.destroy(); } catch (e) { /* 已销毁 */ }
@@ -12594,15 +12626,51 @@
         }
       }
     });
-    /* 点卡片本体（不是底栏控件、不是缩放手柄）= 只重连这一路。
+    /* 点卡片本体（不是底栏控件、不是缩放手柄）= 播放 / 暂停（v1.9.73，按 B 站习惯）。
+       重连挪到「双击」：手动救卡死的那一路还得留着，但不再跟播放/暂停抢单击。
+       还没出画面时（readyState<2，离线/加载中）单击仍然直接重连 —— 那时也没有可暂停的。
        判据放在 click 上而不是 pointerdown：拖动换位用的是 pointerdown，两者不能抢。 */
+    function msCellBlocked(e) {
+      return !!(e.target.closest &&
+                e.target.closest('.ms-btn, .ms-bar, .ms-h, .ms-min, select, input'));
+    }
     grid.addEventListener('click', function (e) {
       if (Date.now() - dragEndAt < 400) return;          // 刚拖过，这一下不算点击
-      if (e.target.closest &&
-          e.target.closest('.ms-btn, .ms-bar, .ms-h, .ms-min, select, input')) return;
+      if (msCellBlocked(e)) return;
+      var cell = e.target.closest ? e.target.closest('.ms-cell') : null;
+      if (!cell) return;
+      var v = cell.querySelector('video');
+      if (!v || v.readyState < 2) { multiReconnect(cell); return; }
+      if (v.paused) {
+        var pr = v.play();
+        if (pr && pr.catch) pr.catch(function () {});
+      } else {
+        v.pause();
+      }
+    });
+    grid.addEventListener('dblclick', function (e) {
+      if (msCellBlocked(e)) return;
       var cell = e.target.closest ? e.target.closest('.ms-cell') : null;
       if (cell) multiReconnect(cell);
     });
+    /* 聚焦（⤢）或全屏这一路时：滚轮上下调这一格的音量（5%/格）。
+       其它模式不拦滚轮，页面照常滚动。 */
+    grid.addEventListener('wheel', function (e) {
+      var cell = e.target.closest ? e.target.closest('.ms-cell') : null;
+      if (!cell) return;
+      var full = document.fullscreenElement && cell.contains(document.fullscreenElement);
+      if (!full && multiFocusId !== cell.getAttribute('data-id')) return;
+      var v = cell.querySelector('video');
+      if (!v) return;
+      e.preventDefault();
+      var id = cell.getAttribute('data-id') || '';
+      var pct = Math.max(0, Math.min(100, Math.round(v.volume * 100) + (e.deltaY < 0 ? 5 : -5)));
+      v.volume = pct / 100;
+      v.muted = pct === 0 || !!multiHidden[id];
+      var s = cell.querySelector('.ms-vol');
+      if (s) s.value = String(pct);
+      msVolSave(id, pct);
+    }, { passive: false });
     // 每格独立音量与画质（参照 DD_Monitor：每一路都能单独调，不用动全局档）
     grid.addEventListener('input', function (e) {
       if (!e.target.classList || !e.target.classList.contains('ms-vol')) return;
@@ -12730,7 +12798,7 @@
       cell.classList.remove('dragging');
       clearDrop();
       mdrag = null;
-      if (moved) dragEndAt = Date.now();      // 拖动松手会补发 click，别当成「点卡片重连」
+      if (moved) dragEndAt = Date.now();      // 拖动松手会补发 click，别当成「点卡片播放/暂停」
       if (!moved || !over || over === cell) return;
       var lead = grid.querySelector('.ms-cell.lead');
       if (lead && (cell === lead || over === lead)) {
@@ -13485,7 +13553,7 @@
     MSYNC.state = 'sampling';
     msyncState('采样中');
     msyncBar(0);
-    msyncNote('正在比对两路画面…（约 ' + Math.round(MSYNC_NEED * 0.4) + ' 秒，期间请不要切换画质或点卡片重连）');
+    msyncNote('正在比对两路画面…（约 ' + Math.round(MSYNC_NEED * 0.4) + ' 秒，期间请不要切换画质或双击卡片重连）');
     var need = MSYNC_NEED, ticks = 0, last = 0;
     var stop = document.getElementById('msync-stop');
     if (stop) stop.hidden = false;

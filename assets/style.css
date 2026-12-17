@@ -1179,6 +1179,22 @@ tr.live-row td { background: color-mix(in srgb, var(--red) 7%, transparent); }
   padding: 0 8px 5px;
   color: #fff;
 }
+/* ---- 音量控件的位置按视图分开（v1.9.73，flex order） ----
+   录播（默认视图）= B 站点播页：右侧依次 清晰度 → 分P → 倍速 → 音量 → 设置 → 宽屏 → 画中画 → 全屏。
+   直播间（view-broadcast）= B 站直播页：音量留在**左**（播放键右边、时间左边）。
+   只改视觉顺序，DOM 顺序与事件不变。 */
+.pv-bar > #ctrl-play { order: 0; }
+.pv-bar > .pv-time { order: 10; }
+.pv-bar > .pv-grow { order: 20; }
+.pv-bar > #qn-wrap { order: 30; }
+.pv-bar > #parts-wrap { order: 31; }
+.pv-bar > #rate-wrap { order: 32; }
+.pv-bar > #vol-wrap { order: 33; }
+.pv-bar > #set-wrap { order: 34; }
+.pv-bar > #btn-theater { order: 35; }
+.pv-bar > #ctrl-pip { order: 36; }
+.pv-bar > #ctrl-fs { order: 37; }
+body.view-broadcast .pv-bar > #vol-wrap { order: 5; }   /* 直播：播放键右侧 */
 .pv-ic {
   width: 30px; height: 30px;
   border: 0;
@@ -4093,7 +4109,7 @@ body.view-multi .col-right { display: none; }
 .multi-grid.portrait .ms-cell video { object-fit: contain; }
 /* 非自由布局：整格可按住拖动，松手与目标格互换位置 */
 .multi-grid:not(.free) .ms-cell { cursor: grab; }
-/* 点卡片 = 只重连这一路：进行中给整格一个边框反馈，别只靠底栏那行小字。 */
+/* 双击卡片 = 只重连这一路：进行中给整格一个边框反馈，别只靠底栏那行小字。 */
 .multi-grid .ms-cell.reconnecting {
   cursor: progress;
   box-shadow: inset 0 0 0 2px var(--red);
