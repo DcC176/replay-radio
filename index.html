@@ -559,6 +559,19 @@ window.__BOOT_T0 = Date.now();
           <button data-ml="g9" type="button" title="九分">9</button>
           <button data-ml="free" type="button" title="卡片可自由拖动、拖右下角缩放">自由</button>
         </div>
+        <!-- 联动模板：1 主 + 小窗（半包围 / 全包围）、2 主、3 主 -->
+        <div class="multi-layout multi-tpl" id="multi-tpl">
+          <button data-ml="m1h" type="button" title="1 个主画面（左上）+ 小窗半包围（底部一排 + 右侧一列）">1主·半包围</button>
+          <button data-ml="m1f" type="button" title="1 个主画面居中 + 小窗绕四周铺满（小窗太少时自动退回半包围）">1主·全包围</button>
+          <button data-ml="m2" type="button" title="2 个主画面并排 + 小窗铺在下方">2主</button>
+          <button data-ml="m3" type="button" title="3 个主画面并排 + 小窗铺在下方">3主</button>
+        </div>
+        <button class="btn small ghost" id="multi-tidy" type="button" hidden
+                title="把自由布局的窗口按网格重新铺满，消除重叠与空白">整理铺满</button>
+        <button class="btn small ghost" id="multi-window" type="button"
+                title="用独立窗口打开监控室（没有标签页栏和地址栏）">独立窗口</button>
+        <button class="btn small ghost" id="multi-imm" type="button" aria-pressed="false"
+                title="收起监控室选项栏，把高度让给画面墙（右上角小按钮可恢复）">沉浸</button>
         <label class="multi-qn">画质
           <select id="multi-qn">
             <option value="min" selected>省流量（最低档）</option>
@@ -604,6 +617,9 @@ window.__BOOT_T0 = Date.now();
           <b>所有直播间都已最小化</b>
           <span>点上方「已隐藏 N 路」可以逐个恢复；刷新页面也会全部恢复。</span>
         </div>
+        <!-- 沉浸模式：选项栏收起后留这个小按钮在角落，点它恢复 -->
+        <button class="btn small ghost multi-imm-exit" id="multi-imm-exit" type="button" hidden
+                title="恢复监控室选项栏">退出沉浸</button>
       </div>
     </section>
 

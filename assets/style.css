@@ -3899,6 +3899,11 @@ body.view-broadcast #btn-quality { display: none; }
   outline: none;
 }
 .multi-note { font-size: 12px; color: var(--muted-2); }
+/* 沉浸模式：收起监控室选项栏，高度让给画面墙；退出入口是右上角的小按钮 */
+body.multi-imm .multi-bar { display: none; }
+.multi-imm-exit { position: fixed; top: 10px; right: 12px; z-index: 80; opacity: .5; }
+.multi-imm-exit:hover, .multi-imm-exit:focus-visible { opacity: 1; }
+.multi-imm-exit[hidden] { display: none; }
 
 /* 监控室全宽：列表 + 画面墙需要吃满窗口。1280 的正文宽会让 9 宫格每格
    只有 250px 宽、左右各空出四五百像素（用户反馈「左右空余位置过多」）。

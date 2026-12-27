@@ -12,6 +12,43 @@ v1.6.3 的平行版本：去掉了全部内置主播与品牌元素，首次打�
 
 ---
 
+## v1.9.74 · 2026-12-27
+
+### 用户看到的更新
+
+- **监控室新增可切换的联动布局模板**（在布局按钮右侧）：
+  - **1主·半包围**：1 个主画面在左上，小窗排成底部一排 + 右侧一列；
+  - **1主·全包围**：1 个主画面居中，小窗绕在四周（小窗太少时自动退回半包围）；
+  - **2主 / 3主**：2~3 个主画面并排在上排，其余小窗在下方铺满。
+  - 每个模板都按当前窗口宽高自动算格子，主画面始终明显大于小窗、各格互不重叠；
+    点某格右上角的放大按钮，可把它换到第一主画面的位置。
+- **自由布局优化**：
+  - 新增「整理铺满」按钮（自由布局时出现）：把窗口按网格重新铺满，消除重叠和大块空白；
+  - 进入自由布局时如果上次摆好的窗口有重叠或超出画面，会自动整理一次；
+  - 拖动或缩放窗口时，靠近画面边缘和相邻窗口会自动对齐，摆放更省劲。
+- **监控室「沉浸」模式**：点工具条上的「沉浸」收起整条选项栏，把高度让给画面墙；
+  右上角留一个「退出沉浸」小按钮恢复。
+- **「独立窗口」打开监控室**：点工具条上的「独立窗口」，会用单独的窗口打开监控室，
+  没有标签页栏、地址栏和收藏栏，只显示画面墙。
+- **修复首次启动时扫码登录一直空白的问题**：还没添加任何主播时，
+  首次引导页里的扫码登录会打不开，二维码一直空白，无法完成登录和添加主播。
+  现在首次启动即可正常扫码登录，并从关注列表批量添加主播；
+  若二维码获取失败，会直接给出提示而不会一直空等。
+
+### 开发者说明
+
+- `tools/serve.py`：`STATIONLESS_OK` 增补 `/api/login/qrcode`、`/api/login/poll`、
+  `/api/logout`、`/api/window/multi`；新增 `api_multi_window(port)`（`find_browser` +
+  `--app=http://127.0.0.1:<port>/#/multi --window-size=1600,900`，复用默认 profile）。
+- `assets/app.js`：新增 `MULTI_TPL`（`m1h / m1f / m2 / m3`）与
+  `multiTplOrder / multiPut / multiBandBoxes / multiTplSemiBoxes / multiTplSurroundBoxes /
+  multiTplLayout`，在 `applyMultiLayout` 竖屏判断之后、通用宫格之前接管；自由布局新增
+  `multiFreeRectsOk / multiFreeTileRects / multiFreeTidy`（重叠或越界时自动整理）、
+  拖动/缩放吸附（0.8% 画布）、`applyMultiImmersive` 与「独立窗口」按钮绑定。
+- `index.html`：`#multi-tpl` 四个模板按钮、`#multi-tidy`、`#multi-window`、`#multi-imm`、
+  `#multi-imm-exit`。
+- `assets/style.css`：`body.multi-imm .multi-bar{display:none}` 与 `.multi-imm-exit` 固定定位。
+
 ## v1.9.73 · 2026-12-17
 
 ### 用户看到的更新

@@ -6462,7 +6462,7 @@
     el.btnLogout.hidden = true;
 
     getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
-      if (d.error) { el.loginStatus.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
+      if (d.error || !d.url || !d.key) { el.loginStatus.textContent = '获取二维码失败：' + (d.error || '服务暂不可用') + '（再点一次可以重试）'; return; }
       el.loginQr.innerHTML = '';
       try {
         new QRCode(el.loginQr, {
@@ -9257,7 +9257,7 @@
         return;
       }
       getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
-        if (d.error) { status.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
+        if (d.error || !d.url || !d.key) { status.textContent = '获取二维码失败：' + (d.error || '服务暂不可用') + '（再点一次可以重试）'; return; }
         try {
           new QRCode(qr, {text: d.url, width: 152, height: 152,
             colorDark: '#000000', colorLight: '#ffffff',
@@ -12711,30 +12711,69 @@
       multiFreeZ += 1;
       cell.style.zIndex = String(20 + (multiFreeZ % 30));   // 正在拖的那张浮到最上面
       cell.classList.add('dragging');
+      /* 吸附：0.8% 画布（≈ 10px）内贴到画布边或别的格子的边上 ——
+         拖完容易对齐、少重叠，也不用像素级微调 */
+      var SNAP = 0.8;
+      var others = [];
+      Array.prototype.forEach.call(grid.querySelectorAll('.ms-cell'), function (c) {
+        if (c === cell) return;
+        var bw = parseFloat(c.style.width) || 0;
+        if (!bw) return;
+        others.push({ x: parseFloat(c.style.left) || 0, y: parseFloat(c.style.top) || 0,
+                      w: bw, h: parseFloat(c.style.height) || 0 });
+      });
+      function snapVal(v, targets) {
+        for (var i = 0; i < targets.length; i++) {
+          if (Math.abs(v - targets[i]) <= SNAP) return targets[i];
+        }
+        return null;
+      }
+      function snapEdge(v, size, targets) {     // 左边或右边任一贴上都算
+        var s = snapVal(v, targets);
+        if (s != null) return s;
+        s = snapVal(v + size, targets);
+        return s != null ? s - size : null;
+      }
 
       function moveTo(ev) {
         movedPx = true;
         var dx = (ev.clientX - sx) / box.width * 100;
         var dy = (ev.clientY - sy) / box.height * 100;
         var x = r.x, y = r.y, w = r.w, h = r.h;
+        var ax = [0, 100], ay = [0, 100], nx, ny;
+        others.forEach(function (o) {
+          ax.push(o.x, o.x + o.w); ay.push(o.y, o.y + o.h);
+        });
         if (hd) {
           // 捏的是哪条边就改哪条：改左边/上边时要连带挪 x/y，右边/下边不动它
           var right = r.x + r.w, bottom = r.y + r.h;
           if (hd.indexOf('e') >= 0) {
             w = Math.min(100 - r.x, Math.max(FREE_MIN_W, r.w + dx));
+            nx = snapVal(r.x + w, ax);
+            if (nx != null) w = Math.min(100 - r.x, Math.max(FREE_MIN_W, nx - r.x));
           } else if (hd.indexOf('w') >= 0) {
             x = Math.min(right - FREE_MIN_W, Math.max(0, r.x + dx));
+            nx = snapVal(x, ax);
+            if (nx != null) x = Math.min(right - FREE_MIN_W, Math.max(0, nx));
             w = right - x;
           }
           if (hd.indexOf('s') >= 0) {
             h = Math.min(100 - r.y, Math.max(FREE_MIN_H, r.h + dy));
+            ny = snapVal(r.y + h, ay);
+            if (ny != null) h = Math.min(100 - r.y, Math.max(FREE_MIN_H, ny - r.y));
           } else if (hd.indexOf('n') >= 0) {
             y = Math.min(bottom - FREE_MIN_H, Math.max(0, r.y + dy));
+            ny = snapVal(y, ay);
+            if (ny != null) y = Math.min(bottom - FREE_MIN_H, Math.max(0, ny));
             h = bottom - y;
           }
         } else {
           x = Math.min(100 - w, Math.max(0, r.x + dx));
           y = Math.min(100 - h, Math.max(0, r.y + dy));
+          nx = snapEdge(x, w, ax);
+          if (nx != null) x = Math.min(100 - w, Math.max(0, nx));
+          ny = snapEdge(y, h, ay);
+          if (ny != null) y = Math.min(100 - h, Math.max(0, ny));
         }
         cell.style.left = x + '%';
         cell.style.top = y + '%';
@@ -12841,22 +12880,61 @@
         });
       });
     Array.prototype.forEach.call(
-      document.querySelectorAll('#multi-layout [data-ml]'), function (b) {
+      document.querySelectorAll('#multi-layout [data-ml], #multi-tpl [data-ml]'), function (b) {
         b.classList.toggle('on', b.getAttribute('data-ml') === multiLayout);
         b.addEventListener('click', function () {
           multiLayout = b.getAttribute('data-ml');
           store.set('xl_mf_layout', multiLayout);
           Array.prototype.forEach.call(
-            document.querySelectorAll('#multi-layout [data-ml]'), function (x) {
+            document.querySelectorAll('#multi-layout [data-ml], #multi-tpl [data-ml]'), function (x) {
               x.classList.toggle('on', x === b);
             });
           // 选了具体宫格 = 退出聚焦：否则聚焦优先，点「四分」看起来像没反应
           if (multiLayout !== 'free') multiFocusId = '';
+          renderMultiTidy();
           // 布局只管「怎么排」：换布局不碰已经在播的直播间。
           // （以前这里会把超出上限的那几路取消勾选并关掉，切一下布局就丢人 —— 用户反馈）
           applyMultiLayout();
         });
       });
+    renderMultiTidy();
+    var tidy = document.getElementById('multi-tidy');
+    if (tidy && tidy.getAttribute('data-bound') !== '1') {
+      tidy.setAttribute('data-bound', '1');
+      tidy.addEventListener('click', multiFreeTidy);
+    }
+    var imm = document.getElementById('multi-imm');
+    if (imm) {
+      imm.classList.toggle('on', !!multiImm);
+      imm.setAttribute('aria-pressed', multiImm ? 'true' : 'false');
+      if (imm.getAttribute('data-bound') !== '1') {
+        imm.setAttribute('data-bound', '1');
+        imm.addEventListener('click', function () {
+          multiImm = !multiImm;
+          store.set('xl_mf_imm', multiImm);
+          applyMultiImmersive();
+        });
+      }
+    }
+    var immX = document.getElementById('multi-imm-exit');
+    if (immX && immX.getAttribute('data-bound') !== '1') {
+      immX.setAttribute('data-bound', '1');
+      immX.addEventListener('click', function () {
+        multiImm = false;
+        store.set('xl_mf_imm', false);
+        applyMultiImmersive();
+      });
+    }
+    var winBtn = document.getElementById('multi-window');
+    if (winBtn && winBtn.getAttribute('data-bound') !== '1') {
+      winBtn.setAttribute('data-bound', '1');
+      winBtn.addEventListener('click', function () {
+        fetch('/api/window/multi').then(function (r) { return r.json(); }).then(function (d) {
+          if (d && d.error) mfNote(d.error);
+          else mfNote('已在新窗口打开监控室（没有标签页栏和地址栏）');
+        }).catch(function () { mfNote('打开独立窗口失败'); });
+      });
+    }
     var add = document.getElementById('multi-add');
     if (add) add.addEventListener('click', multiAdd);
     var sToggle = document.getElementById('multi-side-toggle');
@@ -14041,6 +14119,7 @@
   var multiFollowList = [];
   var multiCustom = store.get('xl_mf_custom', []) || [];   // 手动添加的直播间（「＋ 添加直播间」）
   var multiLayout = store.get('xl_mf_layout', 'auto') || 'auto';
+  var multiImm = store.get('xl_mf_imm', false) || false;   // 沉浸：收起监控室选项栏，把高度让给画面墙
   var multiFocusId = '';
   /* 每格弹幕开关（data-id -> true）与聚焦弹幕面板状态。开关是**按格独立**的：
      关掉一格不影响其它格，也不影响聚焦面板。 */
@@ -14158,6 +14237,69 @@
     store.set('xl_mf_rects', multiFreeRects);
   }
 
+  /* 自由布局：现有矩形是否还合法（都在画布内、尺寸不过小、两两不重叠）。
+     不合法就整墙重新铺一遍 —— 用户要求减少重叠和空白；没毛病时不动他摆好的位置。 */
+  function multiFreeRectsOk(cells, n) {
+    var rs = cells.map(function (c, i) { return freeRectFor(c.getAttribute('data-id'), i, n); });
+    var i, j;
+    for (i = 0; i < n; i++) {
+      var a = rs[i];
+      if (a.x < -0.01 || a.y < -0.01 || a.x + a.w > 100.01 || a.y + a.h > 100.01
+          || a.w < FREE_MIN_W - 0.01 || a.h < FREE_MIN_H - 0.01) return false;
+      for (j = i + 1; j < n; j++) {
+        var b = rs[j];
+        var ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        var oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (ox > 0.2 && oy > 0.2) return false;
+      }
+    }
+    return true;
+  }
+
+  /* 重新铺满：按当前墙的像素宽高挑「单格最大」的网格，把每格写成不带空隙的百分比矩形
+     （无重叠、无空白）。只写数据，不触发重排 —— 调用方自己 applyMultiLayout。 */
+  function multiFreeTileRects(cells, n) {
+    var grid = document.getElementById('multi-grid');
+    if (!grid || !n) return;
+    var W = Math.max(1, grid.clientWidth), H = Math.max(1, grid.clientHeight);
+    var plan = multiBestPlan(n, W, H, false);
+    var cols = plan.cols, rows = plan.rows;
+    var gx = MULTI_GAP / W * 100, gy = MULTI_GAP / H * 100;
+    var tw = (100 - gx * (cols - 1)) / cols, th = (100 - gy * (rows - 1)) / rows;
+    multiOrderCells(cells).forEach(function (c, i) {
+      var r = Math.floor(i / cols), col = i % cols;
+      multiFreeRects[c.getAttribute('data-id')] = {
+        x: +(col * (tw + gx)).toFixed(3), y: +(r * (th + gy)).toFixed(3),
+        w: +tw.toFixed(3), h: +th.toFixed(3)
+      };
+    });
+    store.set('xl_mf_rects', multiFreeRects);
+  }
+
+  function multiFreeTidy() {
+    var grid = document.getElementById('multi-grid');
+    if (!grid) return;
+    var cells = Array.prototype.slice.call(grid.querySelectorAll('.ms-cell')).filter(function (x) {
+      return !multiHidden[x.getAttribute('data-id')];
+    });
+    if (!cells.length) return;
+    multiFreeTileRects(cells, cells.length);
+    applyMultiLayout();
+  }
+
+  function renderMultiTidy() {
+    var t = document.getElementById('multi-tidy');
+    if (t) t.hidden = multiLayout !== 'free';
+  }
+
+  /* 沉浸模式：收起监控室选项栏（.multi-bar），把高度让给画面墙；
+     退出入口是右上角那个「退出沉浸」小按钮。 */
+  function applyMultiImmersive() {
+    var x = document.getElementById('multi-imm-exit');
+    if (x) x.hidden = !multiImm;
+    if (state.view === 'multi') applyMultiLayout();
+  }
+
   /* 选网格：按「单格能铺多大」挑，而不是按「墙的宽高比像不像 16:9」。
 
      旧评分是 `空洞×10 + |(cols*16)/(rows*9) − 16/9|`，于是
@@ -14236,6 +14378,236 @@
       }
     }
     return best;
+  }
+
+  /* ---------------- 联动布局模板（1 主半包围 / 1 主全包围 / 2 主 / 3 主） ----------------
+     与「网格 / 聚焦」并列的一组可切换模板：主画面数量由模板定（1、2 或 3），其余格子是小窗。
+       m1h 半包围：主画面左上，小窗排成「底部一排 + 右侧一列」；
+       m1f 全包围：主画面居中，小窗围在上下左右四边；
+       m2 / m3  ：2~3 个主画面上排并排，小窗在下方铺满。
+     全部按 px 绝对定位（复用 .filling 的规则）。每格仍按 16:9 算、靠 contain 居中 ——
+     用户明确要求完整展示画面不裁剪，所以宁可留一点边也不切画面。 */
+  var MULTI_TPL = { m1h: 1, m1f: 1, m2: 2, m3: 3 };
+
+  function multiTplOrder(cells) {
+    var order = multiOrderCells(cells);
+    if (multiFocusId) {                // 点过 ⤢ 的那格排成第一个主画面
+      var fi = -1;
+      order.some(function (c, i) {
+        if (c.getAttribute('data-id') === multiFocusId) { fi = i; return true; }
+        return false;
+      });
+      if (fi > 0) order.unshift(order.splice(fi, 1)[0]);
+    }
+    return order;
+  }
+
+  function multiPut(cell, b, lead) {
+    cell.style.left = Math.max(0, Math.round(b.x)) + 'px';
+    cell.style.top = Math.max(0, Math.round(b.y)) + 'px';
+    cell.style.width = Math.max(60, Math.round(b.w)) + 'px';
+    cell.style.height = Math.max(34, Math.round(b.h)) + 'px';
+    cell.style.display = '';
+    if (lead) cell.classList.add('lead');
+  }
+
+  /* 一块矩形里把 count 个小窗排成 16:9 网格：行数遍历取「单格最大」的那个，整块居中。
+     行尾不足时该行自身居中，不贴左（避免看起来歪）。 */
+  function multiBandBoxes(count, x0, y0, W, H) {
+    if (count <= 0) return [];
+    var best = null, rows, cols, sz;
+    for (rows = 1; rows <= count; rows++) {
+      cols = Math.ceil(count / rows);
+      sz = multiTileSize(cols, rows, W, H);
+      if (!best || sz.w * sz.h > best.score) {
+        best = { rows: rows, cols: cols, w: sz.w, h: sz.h, score: sz.w * sz.h };
+      }
+    }
+    var b = best, out = [], g = MULTI_GAP;
+    var blockH = b.rows * b.h + (b.rows - 1) * g;
+    var yOff = y0 + Math.max(0, (H - blockH) / 2);
+    for (var i = 0; i < count; i++) {
+      var r = Math.floor(i / b.cols), c = i % b.cols;
+      var inRow = Math.min(b.cols, count - r * b.cols);
+      var rowW = inRow * b.w + (inRow - 1) * g;
+      out.push({ x: x0 + (W - rowW) / 2 + c * (b.w + g), y: yOff + r * (b.h + g),
+                 w: b.w, h: b.h });
+    }
+    return out;
+  }
+
+  /* 半包围：主画面左上；底排 kB 个 + 右列 kR 个（kB + kR = m）。
+     遍历 kR 取「各块比例最接近 16:9」的那个；主画面比 16:9 矮时多出的高度让给底排。 */
+  function multiTplSemiBoxes(W, H, m) {
+    var g = MULTI_GAP;
+    if (m <= 0) {
+      var w0 = Math.min(W, H * 16 / 9), h0 = w0 * 9 / 16;
+      return { main: { x: (W - w0) / 2, y: (H - h0) / 2, w: w0, h: h0 }, subs: [] };
+    }
+    var best = null, kR, kB, bh, bw, mainH, cw, th, mainW, mh, distort;
+    for (kR = 0; kR <= m; kR++) {
+      kB = m - kR;
+      bh = 0; bw = 0; mainH = H;
+      if (kB > 0) {
+        bw = (W - g * (kB - 1)) / kB;
+        bh = bw * 9 / 16;
+        mainH = H - bh - g;
+      }
+      if (mainH < 100) continue;
+      cw = 0; th = 0;
+      if (kR > 0) {
+        th = (mainH - g * (kR - 1)) / kR;
+        cw = th * 16 / 9;
+      }
+      mainW = W - (kR > 0 ? cw + g : 0);
+      if (mainW < 160) continue;
+      mh = Math.min(mainH, mainW * 9 / 16);
+      if (mh < 90) continue;
+      mainW = mh * 16 / 9;              // 高度受限时宽度跟着收，始终保持严格 16:9
+      /* 主画面必须是明显更大的那个：否则「1 主 + 小窗」名不副实（交回下面的兜底摆法） */
+      var smallA = Math.max(kB > 0 ? bw * bh : 0, kR > 0 ? cw * th : 0);
+      if (smallA > 0 && mainW * mh < smallA * 1.6) continue;
+      if (kB > 0) bh += mainH - mh;
+      distort = Math.abs(mainW / mh - 16 / 9);
+      if (kB > 0) distort += Math.abs(bw / bh - 16 / 9);
+      if (kR > 0) distort += Math.abs(cw / th - 16 / 9);
+      if (!best || distort < best.distort) {
+        best = { distort: distort, mainW: mainW, mainH: mh, cw: cw, th: th,
+                 bw: bw, bh: bh, kB: kB, kR: kR };
+      }
+    }
+    if (!best) {
+      // 极端尺寸（小窗太多、墙太窄）下上面的枚举可能一个都不成立：
+      // 退成「主画面左、小窗在右列竖向等分」也总比没有模板强
+      var fw = Math.min(W * 0.66, H * 16 / 9), fh = fw * 9 / 16;
+      var sw2 = W - fw - g;
+      if (sw2 < 80) return null;
+      var subs2 = [], sh2 = (H - g * (m - 1)) / m;
+      for (var q = 0; q < m; q++) {
+        subs2.push({ x: fw + g, y: q * (sh2 + g), w: sw2, h: sh2 });
+      }
+      return { main: { x: 0, y: (H - fh) / 2, w: fw, h: fh }, subs: subs2 };
+    }
+    var subs = [], i;
+    for (i = 0; i < best.kB; i++) {
+      subs.push({ x: i * (best.bw + g), y: H - best.bh, w: best.bw, h: best.bh });
+    }
+    for (i = 0; i < best.kR; i++) {
+      subs.push({ x: W - best.cw, y: i * (best.th + g), w: best.cw, h: best.th });
+    }
+    return { main: { x: 0, y: 0, w: best.mainW, h: best.mainH }, subs: subs };
+  }
+
+  /* 全包围：主画面居中；小窗同尺寸 16:9，排成左列 + 右列 + 上方一排 + 下方一排。
+     枚举「每列放几行」（剩下的给上下两排），按「铺满率 + 是否四面都有小窗」挑最优；
+     摆不下（小窗太少或墙太矮）返回 null，由调用方退回半包围。 */
+  function multiTplSurroundBoxes(W, H, m) {
+    var g = MULTI_GAP;
+    if (m <= 0) {
+      var w0 = Math.min(W, H * 16 / 9), h0 = w0 * 9 / 16;
+      return { main: { x: (W - w0) / 2, y: (H - h0) / 2, w: w0, h: h0 }, subs: [] };
+    }
+    function plan(side, nTop, nBot) {
+      var tw = 0, th = 0, capRow = 99;
+      if (side > 0) {
+        th = (H - g * (side - 1)) / side;
+        tw = th * 16 / 9;
+        if (tw > W * 0.36) return null;
+      }
+      var midX = side > 0 ? tw + g : 0;
+      var midW = W - 2 * midX;
+      if (midW < 200) return null;
+      if (side > 0) {
+        if (nTop > 0) {
+          capRow = Math.floor((midW + g) / (tw + g));
+          if (nTop > capRow || nBot > capRow) return null;
+        }
+      } else {
+        var n = Math.max(nTop, nBot);
+        if (n > 0) {
+          tw = (W - g * (n - 1)) / n;
+          th = tw * 9 / 16;
+          if (th > H * 0.38) return null;
+        }
+      }
+      var midH = H - (nTop > 0 ? th + g : 0) - (nBot > 0 ? th + g : 0);
+      if (midH < 120) return null;
+      var mainH = Math.min(midH, midW * 9 / 16);
+      if (mainH < 90) return null;
+      var mainW = mainH * 16 / 9;
+      if (mainW * mainH < tw * th * 1.6) return null;      // 主画面必须明显大于小窗
+      var subs = [], i;
+      for (i = 0; i < side; i++) {                         // 左右两列，上下均分
+        subs.push({ x: 0, y: i * (th + g), w: tw, h: th });
+        subs.push({ x: W - tw, y: i * (th + g), w: tw, h: th });
+      }
+      var rw, xr;
+      if (nTop > 0) {
+        rw = nTop * tw + (nTop - 1) * g;
+        xr = midX + (midW - rw) / 2;
+        for (i = 0; i < nTop; i++) subs.push({ x: xr + i * (tw + g), y: 0, w: tw, h: th });
+      }
+      if (nBot > 0) {
+        rw = nBot * tw + (nBot - 1) * g;
+        xr = midX + (midW - rw) / 2;
+        for (i = 0; i < nBot; i++) subs.push({ x: xr + i * (tw + g), y: H - th, w: tw, h: th });
+      }
+      var topUse = nTop > 0 ? th + g : 0;
+      var mainBox = { x: midX + (midW - mainW) / 2,
+                      y: topUse + (midH - mainH) / 2, w: mainW, h: mainH };
+      var used = (side * 2 + nTop + nBot) * tw * th + mainW * mainH;
+      var score = used / (W * H) * 100 + (side > 0 && nTop > 0 && nBot > 0 ? 8 : 0);
+      return { main: mainBox, subs: subs, score: score };
+    }
+    var best = null, rest, nTop, nBot, r;
+    for (var side = 0; side * 2 <= m; side++) {
+      rest = m - side * 2;
+      nTop = Math.ceil(rest / 2);
+      nBot = rest - nTop;
+      r = plan(side, nTop, nBot);
+      if (r && (!best || r.score > best.score)) best = r;
+    }
+    return best ? { main: best.main, subs: best.subs } : null;
+  }
+
+  function multiTplLayout(grid, cells, W, H) {
+    var k = MULTI_TPL[multiLayout];
+    if (!k || !cells.length) return false;
+    var order = multiTplOrder(cells);
+    var mainN = Math.min(k, order.length);
+    var mains = order.slice(0, mainN);
+    var subs = order.slice(mainN);
+    var m = subs.length, g = MULTI_GAP;
+    var boxes = null, i;
+    if (multiLayout === 'm1h' || multiLayout === 'm1f') {
+      var one = multiLayout === 'm1f' ? multiTplSurroundBoxes(W, H, m) : null;
+      one = one || multiTplSemiBoxes(W, H, m);
+      if (!one) return false;
+      boxes = { mains: [one.main], subs: one.subs };
+    } else if (m <= 0) {
+      boxes = { mains: multiBandBoxes(mains.length, 0, 0, W, H), subs: [] };
+    } else {
+      var mw = Math.min((W - g * (mainN - 1)) / mainN, H * 0.64 * 16 / 9);
+      var mh = mw * 9 / 16;
+      var x0 = (W - (mainN * mw + (mainN - 1) * g)) / 2;
+      var bandY = mh + g;
+      boxes = {
+        mains: mains.map(function (_, j) { return { x: x0 + j * (mw + g), y: 0, w: mw, h: mh }; }),
+        subs: multiBandBoxes(m, 0, bandY, W, H - bandY)
+      };
+    }
+    grid.classList.add('filling');
+    var mi = 0, si = 0;
+    order.forEach(function (c) {
+      if (mains.indexOf(c) >= 0) {
+        var b = boxes.mains[mi++];
+        if (b) multiPut(c, b, true);
+      } else {
+        var b2 = boxes.subs[si++];
+        if (b2) multiPut(c, b2, false);
+      }
+    });
+    return true;
   }
 
   function layoutMultiFill(grid, n, availW, availH, cells) {
@@ -14455,6 +14827,9 @@
   function applyMultiLayout() {
     var grid = document.getElementById('multi-grid');
     if (!grid) return;
+    document.body.classList.toggle('multi-imm', !!multiImm);
+    var immX = document.getElementById('multi-imm-exit');
+    if (immX) immX.hidden = !multiImm;
     var all = Array.prototype.slice.call(grid.querySelectorAll('.ms-cell'));
     /* 被最小化的不参与排版：n 只用「还看得见的」那几路，其余照常留在 DOM 里
        （视频不停，恢复时立刻有画面 —— 语义是「隐藏窗口」，不是「关掉这一路」）。 */
@@ -14513,6 +14888,7 @@
     if (!n) { sizeMultiGrid(); return; }
 
     if (multiLayout === 'free') {
+      if (!multiFreeRectsOk(cells, n)) multiFreeTileRects(cells, n);
       for (i = 0; i < cells.length; i++) {
         var box = freeRectFor(cells[i].getAttribute('data-id'), i, n);
         cells[i].style.left = box.x + '%';
@@ -14532,6 +14908,8 @@
       multiPortraitLayout(grid, cells, availW, winH);
       return;
     }
+    /* 联动模板（1主半包围 / 1主全包围 / 2主 / 3主）：自己算 px box，算不出来再走通用宫格 */
+    if (MULTI_TPL[multiLayout] && multiTplLayout(grid, cells, availW, winH)) return;
     var plan = multiPlan(n, availW, grid.clientHeight);
     if (plan.fill) {
       if (layoutMultiFill(grid, n, grid.clientWidth, grid.clientHeight, cells)) return;

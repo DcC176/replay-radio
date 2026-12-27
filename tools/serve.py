@@ -1102,6 +1102,8 @@ STATIONLESS_OK = (
     "/api/clip/cover", "/api/clip/cover/preview",
     "/api/clip/cover/choose",  # 本地封面预览/确认，与主播无关
     "/api/page/alive", "/api/page/bye",
+    "/api/login/qrcode", "/api/login/poll", "/api/logout",  # 只依赖登录态；首启引导页就是先扫码再添加主播
+    "/api/window/multi",       # 只是把监控室开进独立应用窗口，与注册表无关
     "/api/protocol/register", "/api/protocol/unregister",
     "/api/following/live",     # 只依赖登录态，与有没有注册主播无关
     "/api/feedback", "/api/feedback/conf",   # 反馈是本机功能，与主播无关
@@ -1224,7 +1226,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.73"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.74"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -12445,6 +12447,8 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/logout":
             code, obj = api_logout()
             return self._json(code, obj)
+        if parsed.path == "/api/window/multi":
+            return self._json(*api_multi_window(self.server.server_address[1]))
         if parsed.path == "/api/status-board":
             code, obj = api_status_board("refresh" in q)
             return self._json(code, obj)
@@ -13526,6 +13530,24 @@ def find_browser():
         if w:
             return w
     return ""
+
+
+def api_multi_window(port):
+    """把监控室开成一个「应用窗口」（Chrome/Edge 的 --app）：没有标签页栏、地址栏、收藏栏。
+
+    网页脚本本身无权隐藏浏览器自带的标签页栏/地址栏 —— 只有让浏览器以 app 模式
+    启动才行。复用默认 profile：localStorage 里的布局记忆与普通标签页是同一份。"""
+    exe = find_browser()
+    if not exe:
+        return 400, {"error": "本机没找到 Chrome / Edge，无法打开独立窗口。"}
+    url = "http://127.0.0.1:%d/#/multi" % port
+    args = [exe, "--app=" + url, "--window-size=1600,900",
+            "--no-first-run", "--no-default-browser-check"]
+    try:
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        return 500, {"error": "启动浏览器失败：%s" % e}
+    return 200, {"ok": True}
 
 
 def _cdp_ws_open(host, port, path):
