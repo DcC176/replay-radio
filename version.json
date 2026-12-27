@@ -1,10 +1,10 @@
 {
-  "version": "1.9.73",
-  "name": "ReplayRadio-v1.9.73.exe",
-  "size": 57615527,
-  "sha256": "ffa6898a80fa75a985af92b9984aa144a25b156c26fc0e8104fa33f4829b896d",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.73/ReplayRadio-v1.9.73.exe",
-  "published": "2026-12-17T10:26:52Z",
-  "notes": "点播放器画面就能播放或暂停；宽屏全屏滚轮调音量；录播/直播/监控室的音量位置按各自界面分开",
+  "version": "1.9.74",
+  "name": "ReplayRadio-v1.9.74.exe",
+  "size": 57623891,
+  "sha256": "28edd59a8e379d0f14d26795e3ffa8084d14c3170899cd3bb85ad12783b36b61",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.74/ReplayRadio-v1.9.74.exe",
+  "published": "2026-12-27T06:51:15Z",
+  "notes": "监控室新增可切换的联动布局模板、自由布局整理铺满与自动对齐、沉浸模式与独立窗口；修复首次启动时扫码登录二维码空白",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
