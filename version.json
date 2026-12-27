@@ -1,10 +1,10 @@
 {
-  "version": "1.9.74",
-  "name": "ReplayRadio-v1.9.74.exe",
-  "size": 57623891,
-  "sha256": "28edd59a8e379d0f14d26795e3ffa8084d14c3170899cd3bb85ad12783b36b61",
-  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.74/ReplayRadio-v1.9.74.exe",
-  "published": "2026-12-27T06:51:15Z",
-  "notes": "监控室新增可切换的联动布局模板、自由布局整理铺满与自动对齐、沉浸模式与独立窗口；修复首次启动时扫码登录二维码空白",
+  "version": "1.9.75",
+  "name": "ReplayRadio-v1.9.75.exe",
+  "size": 57623454,
+  "sha256": "4c922ccff62184244e2bf8123df3fd11225327404d2f38c1a3ee3fce9d343578",
+  "url": "https://github.com/DcC176/replay-radio/releases/download/v1.9.75/ReplayRadio-v1.9.75.exe",
+  "published": "2026-12-27T14:51:10Z",
+  "notes": "监控室关注列表读取失败时先显示上次保存的名单并提示原因，开播状态查询改为逐批间隔、遇限流即暂停等待",
   "_note": "软件内更新检查的兜底数据源。发版时随 site/index.html 的 VERSION 一起改，发布到 gh-pages 后生效。"
 }
