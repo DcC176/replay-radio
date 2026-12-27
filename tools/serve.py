@@ -1226,7 +1226,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.74"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.75"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -6390,11 +6390,13 @@ FOLLOW_UIDS_TTL = 1800           # 关注关系变化很慢，uid 名单缓存�
 # 超过这个时长就当作没有 —— 半年前的名单没有意义。
 FOLLOW_DISK = os.path.join(ROOT, "data", "follow_cache.json")
 # 落盘缓存只负责「刚重启就有一份东西可画」。在播名单是会过期的：晚上 88 位、
-# 次日白天只剩 36 位是正常现象，所以最多认一小时 —— 之前给 24 小时，
-# 结果 20 小时前的名单被当成「当前在播」，格子里全写着「未开播」。
-FOLLOW_DISK_TTL = 3600
+# 次日白天只剩 36 位是正常现象。之前给 24 小时、旧名单被当成「当前在播」且没有任何
+# 提示，才收紧到一小时；但一小时在「上游 412 封禁几小时」时会把整个关注列表清空
+# （用户只看到一句读取失败）。折中：放宽到 24 小时，但只在「有旧数据」时兜底显示 ——
+# 前端会标明「数据为 N 小时前」，刷新失败时带上 error 原因、不再冒充最新。
+FOLLOW_DISK_TTL = 86400
 FOLLOW_CACHE = {"at": 0.0, "list": [], "uids": [], "uids_at": 0.0, "busy": False,
-                "disk_tried": False}
+                "disk_tried": False, "error": ""}
 FOLLOW_LOCK = threading.Lock()
 
 
@@ -7141,22 +7143,33 @@ def _follow_live_fetch(force_uids=False):
     uids = _following_uids()
     batches = [uids[i:i + FOLLOW_BATCH] for i in range(0, len(uids), FOLLOW_BATCH)]
     live = []
-    if batches:
-        with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(FOLLOW_WORKERS, len(batches))) as ex:
-            got = list(ex.map(_follow_batch, batches))
-        # 失败批次单独重试一次（间隔 0.4 秒，避开瞬时 412 / 连接被关）
-        for i, g in enumerate(got):
-            if g is None:
-                time.sleep(0.4)
-                got[i] = _follow_batch(batches[i])
-        missing = [i + 1 for i, g in enumerate(got) if g is None]
-        if missing:
-            raise RuntimeError("开播状态有 %d/%d 批取失败（第 %s 批，可能被限流）"
-                               % (len(missing), len(batches),
-                                  "、".join(str(x) for x in missing[:5])))
-        for g in got:
-            live.extend(g)
+    missing = []
+    total = len(batches)
+    for i, b in enumerate(batches):
+        g = _follow_batch(b)
+        if g is None:
+            # 失败批次单独重试一次（间隔 0.4 秒，避开瞬时 412 / 连接被关）
+            time.sleep(0.4)
+            g = _follow_batch(b)
+        if g is None:
+            missing.append(i + 1)
+            # 已经撞上 412 冷却：剩下的批次再打只会在冷却期白撞、把惩罚窗口撑长
+            if ban_left("https://api.live.bilibili.com/") > 0:
+                missing.extend(range(i + 2, total + 1))
+                break
+            continue
+        live.extend(g)
+        # 批次之间留一点间隔：以前 3 路并发一口气把 11 批（1600 个关注）打完，
+        # 是 412 的主要来源；串行 + 0.15 秒间隔把瞬时密度降下来了
+        if i + 1 < total:
+            time.sleep(0.15)
+    if missing:
+        left = ban_left("https://api.live.bilibili.com/")
+        if left > 0:
+            raise RuntimeError("B 站限流（412），约 %d 秒后再试" % int(left))
+        raise RuntimeError("开播状态有 %d/%d 批取失败（第 %s 批，可能被限流）"
+                           % (len(missing), len(batches),
+                              "、".join(str(x) for x in missing[:5])))
     live.sort(key=lambda x: -(x.get("online") or 0))    # 人多的排前面，监控场景直觉
     return live
 
@@ -7225,6 +7238,7 @@ def _follow_store(live):
     with FOLLOW_LOCK:
         FOLLOW_CACHE["at"] = time.time()
         FOLLOW_CACHE["list"] = live
+        FOLLOW_CACHE["error"] = ""
     _follow_disk_save()
 
 
@@ -7245,6 +7259,8 @@ def _kick_follow_refresh():
             print("[follow] 后台刷新完成：%d 位在播，%d ms"
                   % (len(FOLLOW_CACHE["list"]), int((time.time() - t0) * 1000)))
         except Exception as e:
+            with FOLLOW_LOCK:
+                FOLLOW_CACHE["error"] = str(e)[:100]
             print("[follow] 后台刷新失败（继续用旧数据）：%s" % e)
         finally:
             with FOLLOW_LOCK:
@@ -7288,12 +7304,18 @@ def api_following_live(force=False):
         if now - FOLLOW_CACHE["at"] < FOLLOW_LIVE_TTL:
             return 200, {"list": old, "cached": True}
         busy = _kick_follow_refresh()
-        return 200, {"list": old, "cached": True, "stale": True,
-                     "age": int(now - FOLLOW_CACHE["at"]), "refreshing": busy}
+        out = {"list": old, "cached": True, "stale": True,
+               "age": int(now - FOLLOW_CACHE["at"]), "refreshing": busy}
+        if FOLLOW_CACHE.get("error"):
+            out["error"] = FOLLOW_CACHE["error"]
+        return 200, out
     if old and force and FOLLOW_CACHE["busy"]:
         # 已经在后台刷了：再同步跑一轮只会白打一遍接口（还可能招风控）
-        return 200, {"list": old, "cached": True, "stale": True, "refreshing": True,
-                     "age": int(now - FOLLOW_CACHE["at"])}
+        out = {"list": old, "cached": True, "stale": True, "refreshing": True,
+               "age": int(now - FOLLOW_CACHE["at"])}
+        if FOLLOW_CACHE.get("error"):
+            out["error"] = FOLLOW_CACHE["error"]
+        return 200, out
     t0 = time.time()
     if force:
         FOLLOW_CACHE["force_at"] = now        # 记下这次真的打了 B 站

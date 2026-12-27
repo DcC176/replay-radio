@@ -15216,12 +15216,17 @@
      页面于是每 2.5 秒重取一次、永远停不下来（用户看到的「反复自动刷新」）。
      现在最多追 3 次（3 / 8 / 15 秒），仍失败就停在「数据为 N 分钟前，刷新失败」，
      等用户点「刷新开播状态」再同步取。 */
+  /* 数据有多旧：超过两小时按「N 小时前」说（上游封禁时旧数据可能放很久） */
+  function mfAgeText(ageMin) {
+    return ageMin >= 120 ? (Math.round(ageMin / 60) + ' 小时前') : (ageMin + ' 分钟前');
+  }
+
   function mfScheduleRetry(ageMin, n, auto) {
     if (mfRetryTimer) return;                 // 已经排了一条，别叠加
     if (!auto) return;                        // 后端已明确报错：等用户手动刷新
     if (mfRetryN >= 3) {
       if (state.view === 'multi' && multiSrc === 'following') {
-        mfNote(n + ' 位关注在播 · 数据为 ' + ageMin + ' 分钟前，刷新失败（可点「刷新开播状态」重试）');
+        mfNote(n + ' 位关注在播 · 数据为 ' + mfAgeText(ageMin) + '，刷新失败（可点「刷新开播状态」重试）');
       }
       return;
     }
@@ -15279,7 +15284,7 @@
         if (!quiet) {
           mfNote(list.length + ' 位关注在播 · 点左侧加入监控墙（声音默认关）'
             + (res.j.stale
-                ? ('　·　数据为 ' + ageMin + ' 分钟前，'
+                ? ('　·　数据为 ' + mfAgeText(ageMin) + '，'
                    + (res.j.error || '正在后台刷新…'))
                 : ''));
         }
